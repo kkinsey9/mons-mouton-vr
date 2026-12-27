@@ -523,9 +523,27 @@ hudTex.anisotropy = 4;
 const hudPanel = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 0.95), new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthWrite: false, depthTest: false }));
 hudPanel.renderOrder = 999;
 // sky visor HUD: attached to the camera so it stays in the upper line of sight in VR and on desktop
-hudPanel.position.set(0, 0.66, -2.8);
-hudPanel.rotation.x = -0.08;
-camera.add(hudPanel);
+// v3: HUD lives in headYaw (rover-forward frame), NOT on `camera` — in WebXR the
+// user camera object does not carry the headset eye pose, so a camera child sits at floor level.
+headYaw.add(hudPanel);
+const hudEye = new THREE.Vector3();
+function placeHud() {
+  if (renderer.xr.isPresenting) {
+    const xrCam = renderer.xr.getCamera();
+    xrCam.getWorldPosition(hudEye);
+    headYaw.updateWorldMatrix(true, false);
+    headYaw.worldToLocal(hudEye);
+    if (hudEye.y < 0.3) hudEye.y = 1.4; // pose not ready yet
+    hudPanel.position.set(hudEye.x, hudEye.y + 0.42, hudEye.z - 2.6);
+    hudPanel.rotation.set(-0.16, 0, 0);
+    // local-floor already puts the eyes ~1.2-1.6 m above the rig: keep seated height in cockpit
+    const target = viewIdx === 0 ? 1.35 : viewIdx === 1 ? 2.2 : 2.0;
+    cameraRig.position.y = target - hudEye.y;
+  } else {
+    hudPanel.position.set(0, 0.5, -2.8);
+    hudPanel.rotation.set(-0.1, 0, 0);
+  }
+}
 
 // ---------- state ----------
 let rx = 0, rz = 0, heading = 0; // face north (-z), toward the low Sun and Earth; the crater rim is behind
@@ -623,6 +641,8 @@ function stickAxes(gp: Gamepad): [number, number] {
   const p01 = Math.hypot(a[0] ?? 0, a[1] ?? 0), p23 = Math.hypot(a[2] ?? 0, a[3] ?? 0);
   return p23 >= p01 && a.length >= 4 ? [a[2] ?? 0, a[3] ?? 0] : [a[0] ?? 0, a[1] ?? 0];
 }
+let ctrlInfo = 'CTRL: NONE';
+let rawT = 0, rawS = 0;
 function pollXR(dt: number): { throttle: number; steer: number } {
   let throttle = 0, steer = 0;
   const session = renderer.xr.getSession();
@@ -630,7 +650,11 @@ function pollXR(dt: number): { throttle: number; steer: number } {
   const pads: { id: XRHandedness; gp: Gamepad }[] = [];
   for (const src of session.inputSources) if (src.gamepad) pads.push({ id: src.handedness, gp: src.gamepad });
   const hasLeft = pads.some((p) => p.id === 'left');
+  const hands = pads.map((p) => p.id === 'left' ? 'L' : p.id === 'right' ? 'R' : '?');
+  ctrlInfo = pads.length === 0 ? 'CTRL: NONE' : 'CTRL: ' + hands.join('+');
+  rawT = 0; rawS = 0;
   for (const { id, gp } of pads) {
+    if (id !== 'right' || !hasLeft) { const [ax, ay] = stickAxes(gp); rawS = -ax; rawT = -ay; }
     const [sx, sy] = stickAxes(gp);
     const x = dz(sx), y = dz(sy);
     const drives = id !== 'right' || !hasLeft;
@@ -724,7 +748,11 @@ function drawHUD(fps: number) {
     ctx.font = 'bold 40px system-ui, sans-serif'; ctx.fillStyle = c; ctx.fillText(v, colX, y + 30);
   });
   ctx.font = '22px system-ui, sans-serif'; ctx.fillStyle = '#bfefff';
-  ctx.fillText('L-stick drive · R-stick look · Trigger/A overlay · B/Y speed · Grip view' + (overlayOn ? '  · OVERLAY ON' : ''), 40, H - 44);
+  ctx.font = '20px system-ui, sans-serif'; ctx.fillText('L-stick drive · R-stick look · Trigger/A overlay · B/Y speed · Grip view', 40, H - 42);
+  ctx.textAlign = 'right'; ctx.font = 'bold 26px system-ui, sans-serif'; ctx.fillStyle = '#ffe45c';
+  ctx.fillText(ctrlInfo + '  T:' + rawT.toFixed(1) + ' S:' + rawS.toFixed(1), W - 40, H - 44); ctx.textAlign = 'left';
+  ctx.font = 'bold 30px system-ui, sans-serif'; ctx.fillStyle = '#ffe45c';
+  ctx.fillText('v3 · ' + (overlayOn ? 'OVERLAY ON' : 'OVERLAY OFF'), W - 250, 118);
   ctx.shadowBlur = 0;
   void fps;
   hudTex.needsUpdate = true;
@@ -793,6 +821,7 @@ renderer.setAnimationLoop(() => {
   hudTimer += dt;
   if (hudTimer > 0.1) { hudTimer = 0; drawHUD(fpsAvg); }
 
+  placeHud();
   renderer.render(scene, camera);
 });
 
