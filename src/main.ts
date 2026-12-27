@@ -188,6 +188,8 @@ const terrainMat = new THREE.MeshStandardMaterial({
   normalScale: new THREE.Vector2(0.06, 0.06), vertexColors: true, roughness: 1.0, metalness: 0.0,
 });
 const terrain = new THREE.Mesh(geo, terrainMat);
+terrainMat.side = THREE.DoubleSide;
+terrain.frustumCulled = false;
 scene.add(terrain);
 
 // skirt so edges don't show void
@@ -529,16 +531,14 @@ headYaw.add(hudPanel);
 const hudEye = new THREE.Vector3();
 function placeHud() {
   if (renderer.xr.isPresenting) {
-    const xrCam = renderer.xr.getCamera();
-    xrCam.getWorldPosition(hudEye);
-    headYaw.updateWorldMatrix(true, false);
-    headYaw.worldToLocal(hudEye);
-    if (hudEye.y < 0.3) hudEye.y = 1.4; // pose not ready yet
-    hudPanel.position.set(hudEye.x, hudEye.y + 0.42, hudEye.z - 2.6);
-    hudPanel.rotation.set(-0.16, 0, 0);
-    // local-floor already puts the eyes ~1.2-1.6 m above the rig: keep seated height in cockpit
+    // v4: use ONLY the headset's local height (local-floor pose, relative to the rig).
+    // Never read world Y here: world Y includes cameraRig.position.y and feeds back every frame.
+    const localHeadY = THREE.MathUtils.clamp(renderer.xr.getCamera().position.y || 1.15, 0.5, 2.0);
     const target = viewIdx === 0 ? 1.35 : viewIdx === 1 ? 2.2 : 2.0;
-    cameraRig.position.y = target - hudEye.y;
+    const baseY = viewIdx === 0 ? 0.55 : viewIdx === 1 ? -0.1 : 4.5;
+    cameraRig.position.set(0, target - localHeadY, baseY); // absolute, non-accumulating
+    hudPanel.position.set(0, localHeadY + 0.38, -2.6);
+    hudPanel.rotation.set(-0.14, 0, 0);
   } else {
     hudPanel.position.set(0, 0.5, -2.8);
     hudPanel.rotation.set(-0.1, 0, 0);
@@ -622,7 +622,7 @@ const styleVR = () => {
 styleVR();
 new MutationObserver(() => { if (vrBtn.textContent === 'ENTER VR') vrBtn.textContent = 'ENTER VR (Quest 2)'; }).observe(vrBtn, { childList: true, characterData: true, subtree: true });
 renderer.xr.addEventListener('sessionstart', () => { styleVR(); document.getElementById('ui')!.style.display = 'none'; });
-renderer.xr.addEventListener('sessionend', () => { styleVR(); document.getElementById('ui')!.style.display = 'flex'; });
+renderer.xr.addEventListener('sessionend', () => { applyView(); styleVR(); document.getElementById('ui')!.style.display = 'flex'; });
 if (!navigator.xr) {
   vrBtn.textContent = 'VR NOT AVAILABLE IN THIS BROWSER';
 }
@@ -752,7 +752,7 @@ function drawHUD(fps: number) {
   ctx.textAlign = 'right'; ctx.font = 'bold 26px system-ui, sans-serif'; ctx.fillStyle = '#ffe45c';
   ctx.fillText(ctrlInfo + '  T:' + rawT.toFixed(1) + ' S:' + rawS.toFixed(1), W - 40, H - 44); ctx.textAlign = 'left';
   ctx.font = 'bold 30px system-ui, sans-serif'; ctx.fillStyle = '#ffe45c';
-  ctx.fillText('v3 · ' + (overlayOn ? 'OVERLAY ON' : 'OVERLAY OFF'), W - 250, 118);
+  ctx.fillText('v4 · ' + (overlayOn ? 'OVERLAY ON' : 'OVERLAY OFF'), W - 250, 118);
   ctx.shadowBlur = 0;
   void fps;
   hudTex.needsUpdate = true;
