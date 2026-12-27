@@ -441,6 +441,7 @@ const styleVR = () => {
   });
 };
 styleVR();
+new MutationObserver(() => { if (vrBtn.textContent === 'ENTER VR') vrBtn.textContent = 'ENTER VR (Quest 2)'; }).observe(vrBtn, { childList: true, characterData: true, subtree: true });
 renderer.xr.addEventListener('sessionstart', () => { styleVR(); document.getElementById('ui')!.style.display = 'none'; });
 renderer.xr.addEventListener('sessionend', () => { styleVR(); document.getElementById('ui')!.style.display = 'flex'; });
 if (!navigator.xr) {
