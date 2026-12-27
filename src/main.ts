@@ -54,52 +54,139 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000000);
 const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 6000);
 
-// ---------- terrain mesh ----------
-function makeRegolithTexture(): THREE.CanvasTexture {
-  const S = 512, cv = document.createElement('canvas');
-  cv.width = cv.height = S;
-  const ctx = cv.getContext('2d')!;
-  const img = ctx.createImageData(S, S);
-  let seed = 12345;
+// ---------- procedural lunar regolith texture set (1024) ----------
+const TEX = 1024;
+const MAXANISO = renderer.capabilities.getMaxAnisotropy();
+function hash2(ix: number, iy: number, seed: number) {
+  let h = (ix * 374761393 + iy * 668265263 + seed * 1442695041) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function vnoise(x: number, y: number, per: number, seed: number) {
+  const ix = Math.floor(x), iy = Math.floor(y);
+  let fx = x - ix, fy = y - iy;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const w = (i: number) => ((i % per) + per) % per;
+  const a = hash2(w(ix), w(iy), seed), b = hash2(w(ix + 1), w(iy), seed);
+  const c = hash2(w(ix), w(iy + 1), seed), d = hash2(w(ix + 1), w(iy + 1), seed);
+  return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+}
+function fbm(u: number, v: number, base: number, oct: number, seed: number) {
+  let sum = 0, amp = 0.5, per = base, f = base;
+  for (let o = 0; o < oct; o++) { sum += amp * vnoise(u * f, v * f, per, seed + o * 17); amp *= 0.5; per *= 2; f *= 2; }
+  return sum;
+}
+interface Craterlet { x: number; y: number; r: number; depth: number }
+function makeCraterlets(n: number, seed: number, rmin: number, rmax: number): Craterlet[] {
+  let s = seed;
+  const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+  const out: Craterlet[] = [];
+  for (let i = 0; i < n; i++) out.push({ x: rnd(), y: rnd(), r: rmin + Math.pow(rnd(), 2) * (rmax - rmin), depth: 0.5 + rnd() * 0.5 });
+  return out;
+}
+function craterField(list: Craterlet[], u: number, v: number) {
+  let h = 0;
+  for (const c of list) {
+    let dx = Math.abs(u - c.x), dy = Math.abs(v - c.y);
+    if (dx > 0.5) dx = 1 - dx; if (dy > 0.5) dy = 1 - dy;
+    const d = Math.hypot(dx, dy) / c.r;
+    if (d > 1.6) continue;
+    if (d < 1) h -= c.depth * (1 - d * d) * 0.8;
+    h += c.depth * 0.28 * Math.exp(-((d - 1.05) * (d - 1.05)) / 0.05);
+  }
+  return h;
+}
+function makeRegolithSet() {
+  const S = TEX;
+  const micro = makeCraterlets(22, 99, 0.008, 0.03);
+  const hgt = new Float32Array(S * S);
+  const alb = document.createElement('canvas'); alb.width = alb.height = S;
+  const rgh = document.createElement('canvas'); rgh.width = rgh.height = S;
+  const nrm = document.createElement('canvas'); nrm.width = nrm.height = S;
+  const actx = alb.getContext('2d')!, rctx = rgh.getContext('2d')!, nctx = nrm.getContext('2d')!;
+  const ai = actx.createImageData(S, S), ri = rctx.createImageData(S, S), ni = nctx.createImageData(S, S);
+  let seed = 4242;
   const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
-  for (let i = 0; i < S * S; i++) {
-    const n = 118 + (rnd() - 0.5) * 46 + (rnd() > 0.985 ? 40 : 0);
-    img.data[i * 4] = n; img.data[i * 4 + 1] = n * 0.98; img.data[i * 4 + 2] = n * 0.94; img.data[i * 4 + 3] = 255;
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const u = x / S, v = y / S, i = y * S + x;
+    const broad = fbm(u, v, 4, 4, 3);
+    const grain = fbm(u, v, 32, 3, 11);
+    const fine = rnd();
+    const cr = craterField(micro, u, v);
+    hgt[i] = broad * 0.55 + grain * 0.3 + cr * 0.9 + fine * 0.05;
+    let a = 112 + (broad - 0.5) * 26 + (grain - 0.5) * 40 + (fine - 0.5) * 34 + cr * 9;
+    if (fine > 0.992) a += 38;
+    a = Math.max(40, Math.min(210, a));
+    ai.data[i * 4] = a; ai.data[i * 4 + 1] = a * 0.985; ai.data[i * 4 + 2] = a * 0.95; ai.data[i * 4 + 3] = 255;
+    const r = Math.max(180, Math.min(255, 236 + (grain - 0.5) * 30 - cr * 10));
+    ri.data[i * 4] = ri.data[i * 4 + 1] = ri.data[i * 4 + 2] = r; ri.data[i * 4 + 3] = 255;
   }
-  ctx.putImageData(img, 0, 0);
-  for (let k = 0; k < 90; k++) { // small pits
-    const x = rnd() * S, y = rnd() * S, rr = 2 + rnd() * 7;
-    const g = ctx.createRadialGradient(x, y, 0, x, y, rr);
-    g.addColorStop(0, 'rgba(40,38,36,0.55)'); g.addColorStop(0.8, 'rgba(90,88,84,0.15)'); g.addColorStop(1, 'rgba(150,148,142,0.25)');
-    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, rr, 0, Math.PI * 2); ctx.fill();
+  const H = (x: number, y: number) => hgt[((y + S) % S) * S + ((x + S) % S)];
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const i = (y * S + x) * 4;
+    const dx = (H(x + 1, y) - H(x - 1, y)) * 1.6, dy = (H(x, y + 1) - H(x, y - 1)) * 1.6;
+    const len = Math.hypot(dx, dy, 1);
+    ni.data[i] = (-dx / len * 0.5 + 0.5) * 255;
+    ni.data[i + 1] = (dy / len * 0.5 + 0.5) * 255;
+    ni.data[i + 2] = (1 / len * 0.5 + 0.5) * 255;
+    ni.data[i + 3] = 255;
   }
-  const t = new THREE.CanvasTexture(cv);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.repeat.set(150, 150); // ~2 m per tile
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
-  return t;
+  actx.putImageData(ai, 0, 0); rctx.putImageData(ri, 0, 0); nctx.putImageData(ni, 0, 0);
+  const mk = (cv: HTMLCanvasElement, srgb: boolean) => {
+    const t = new THREE.CanvasTexture(cv);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(60, 60);
+    t.anisotropy = MAXANISO;
+    if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  };
+  return { map: mk(alb, true), normalMap: mk(nrm, false), roughnessMap: mk(rgh, false) };
 }
 
-const geo = new THREE.PlaneGeometry((COLS - 1) * CELL, (ROWS - 1) * CELL, COLS - 1, ROWS - 1);
+function cr(p0: number, p1: number, p2: number, p3: number, t: number) {
+  return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (-p0 + 3 * p1 - 3 * p2 + p3) * t * t * t);
+}
+function demBicubic(fc: number, fr: number) {
+  const c1 = Math.floor(fc), r1 = Math.floor(fr), tx = fc - c1, ty = fr - r1;
+  const E = (r: number, c: number) => elev[THREE.MathUtils.clamp(r, 0, ROWS - 1) * COLS + THREE.MathUtils.clamp(c, 0, COLS - 1)];
+  const rows: number[] = [];
+  for (let j = -1; j <= 2; j++) rows.push(cr(E(r1 + j, c1 - 1), E(r1 + j, c1), E(r1 + j, c1 + 1), E(r1 + j, c1 + 2), tx));
+  return cr(rows[0], rows[1], rows[2], rows[3], ty);
+}
+function slopeBilinear(fc: number, fr: number) {
+  const c0 = Math.floor(fc), r0 = Math.floor(fr), tx = fc - c0, ty = fr - r0;
+  const S = (r: number, c: number) => slope[THREE.MathUtils.clamp(r, 0, ROWS - 1) * COLS + THREE.MathUtils.clamp(c, 0, COLS - 1)];
+  return (S(r0, c0) * (1 - tx) + S(r0, c0 + 1) * tx) * (1 - ty) + (S(r0 + 1, c0) * (1 - tx) + S(r0 + 1, c0 + 1) * tx) * ty;
+}
+
+const DENSE = 256;
+const geo = new THREE.PlaneGeometry((COLS - 1) * CELL, (ROWS - 1) * CELL, DENSE - 1, DENSE - 1);
 geo.rotateX(-Math.PI / 2);
+const vslope = new Float32Array(DENSE * DENSE);
 {
   const pos = geo.attributes.position as THREE.BufferAttribute;
-  for (let i = 0; i < pos.count; i++) pos.setY(i, elev[i] - E0);
+  for (let i = 0; i < pos.count; i++) {
+    const fc = ((pos.getX(i) + HALF_X) / CELL), fr = ((pos.getZ(i) + HALF_Z) / CELL);
+    pos.setY(i, demBicubic(fc, fr) - E0);
+    vslope[i] = slopeBilinear(fc, fr);
+  }
   geo.computeVertexNormals();
 }
 const baseColors = new Float32Array(geo.attributes.position.count * 3);
 {
   const nrm = geo.attributes.normal as THREE.BufferAttribute;
   for (let i = 0; i < nrm.count; i++) {
-    // subtle albedo variation with slope: steeper faces slightly brighter/fresher
-    const s = slope[i] / 25;
+    const s = vslope[i] / 25;
     const v = 0.86 + 0.14 * Math.min(1, s) + 0.04 * nrm.getY(i);
     baseColors[i * 3] = v; baseColors[i * 3 + 1] = v * 0.99; baseColors[i * 3 + 2] = v * 0.96;
   }
 }
 geo.setAttribute('color', new THREE.BufferAttribute(baseColors.slice(), 3));
-const terrainMat = new THREE.MeshStandardMaterial({ map: makeRegolithTexture(), vertexColors: true, roughness: 1.0, metalness: 0.0 });
+const regolith = makeRegolithSet();
+const terrainMat = new THREE.MeshStandardMaterial({
+  map: regolith.map, normalMap: regolith.normalMap, roughnessMap: regolith.roughnessMap,
+  normalScale: new THREE.Vector2(0.06, 0.06), vertexColors: true, roughness: 1.0, metalness: 0.0,
+});
 const terrain = new THREE.Mesh(geo, terrainMat);
 scene.add(terrain);
 
@@ -130,7 +217,7 @@ function applyOverlay() {
   for (let i = 0; i < col.count; i++) {
     let r = baseColors[i * 3], g = baseColors[i * 3 + 1], b = baseColors[i * 3 + 2];
     if (overlayOn) {
-      const s = slope[i];
+      const s = vslope[i];
       if (s > NOGO) { r = r * 0.35 + 0.85; g = g * 0.3 + 0.05; b = b * 0.3 + 0.05; }
       else if (s > CAUTION) { r = r * 0.45 + 0.6; g = g * 0.45 + 0.42; b = b * 0.4; }
       else { r = r * 0.55; g = g * 0.55 + 0.38; b = b * 0.55 + 0.05; }
@@ -143,26 +230,103 @@ function applyOverlay() {
   btn.classList.toggle('on', overlayOn);
 }
 
-// ---------- boulders (instanced, deterministic) ----------
+// ---------- sculpted lunar rocks (instanced, deterministic) ----------
+function rockNoise3(x: number, y: number, z: number, seed: number) {
+  const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+  let fx = x - ix, fy = y - iy, fz = z - iz;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy); fz = fz * fz * (3 - 2 * fz);
+  const h = (a: number, b: number, c: number) => hash2(a * 57 + c * 131, b * 113 + c * 7, seed);
+  const l = (a: number, b: number, t: number) => a + (b - a) * t;
+  const x00 = l(h(ix, iy, iz), h(ix + 1, iy, iz), fx), x10 = l(h(ix, iy + 1, iz), h(ix + 1, iy + 1, iz), fx);
+  const x01 = l(h(ix, iy, iz + 1), h(ix + 1, iy, iz + 1), fx), x11 = l(h(ix, iy + 1, iz + 1), h(ix + 1, iy + 1, iz + 1), fx);
+  return l(l(x00, x10, fy), l(x01, x11, fy), fz);
+}
+function makeLunarRock(seed: number, detail: number, rough: number, planes: number) {
+  const g = new THREE.IcosahedronGeometry(1, detail);
+  const pos = g.attributes.position as THREE.BufferAttribute;
+  const v = new THREE.Vector3();
+  let s = seed;
+  const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+  const stretch = new THREE.Vector3(0.85 + rnd() * 0.4, 0.78 + rnd() * 0.25, 0.85 + rnd() * 0.4);
+  const cuts: { n: THREE.Vector3; d: number }[] = [];
+  for (let k = 0; k < planes; k++) cuts.push({ n: new THREE.Vector3(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalize(), d: 0.62 + rnd() * 0.25 });
+  const disp: number[] = [];
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i).normalize();
+    let n = 0, amp = 0.5, f = 1.3;
+    for (let o = 0; o < 4; o++) { const q = rockNoise3(v.x * f + 10, v.y * f + 20, v.z * f + 30, seed + o); n += amp * (1 - Math.abs(q * 2 - 1)); amp *= 0.5; f *= 2.1; }
+    let r = 0.78 + rough * (n - 0.5) * 0.9;
+    for (const c of cuts) { const pr = v.dot(c.n); if (pr > 0) r = Math.min(r, c.d / pr); }
+    disp.push(r);
+  }
+  const acc = new Map<string, [number, number]>();
+  const key = (i: number) => pos.getX(i).toFixed(4) + ',' + pos.getY(i).toFixed(4) + ',' + pos.getZ(i).toFixed(4);
+  for (let i = 0; i < pos.count; i++) { const k = key(i); const a = acc.get(k) || [0, 0]; a[0] += disp[i]; a[1]++; acc.set(k, a); }
+  const cols = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const a = acc.get(key(i))!; const r = a[0] / a[1];
+    v.fromBufferAttribute(pos, i).normalize();
+    pos.setXYZ(i, v.x * r * stretch.x, v.y * r * stretch.y, v.z * r * stretch.z);
+    const pit = rockNoise3(v.x * 9 + 3, v.y * 9 + 5, v.z * 9 + 7, seed + 50);
+    const shade = 0.78 + 0.22 * THREE.MathUtils.clamp((r - 0.6) / 0.5, 0, 1) - 0.12 * (pit > 0.62 ? 1 : 0);
+    cols[i * 3] = shade; cols[i * 3 + 1] = shade * 0.99; cols[i * 3 + 2] = shade * 0.96;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+  g.computeVertexNormals();
+  return g;
+}
+function makeRockTexture() {
+  const S = 256, cv = document.createElement('canvas'); cv.width = cv.height = S;
+  const ctx = cv.getContext('2d')!;
+  const img = ctx.createImageData(S, S);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const u = x / S, v = y / S, i = (y * S + x) * 4;
+    const n = fbm(u, v, 8, 4, 71);
+    const a = 120 + (n - 0.5) * 70;
+    img.data[i] = a; img.data[i + 1] = a * 0.99; img.data[i + 2] = a * 0.96; img.data[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  let seed = 5;
+  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+  for (let k = 0; k < 160; k++) {
+    const x = rnd() * S, y = rnd() * S, r = 1 + rnd() * 4;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, 'rgba(30,30,30,0.6)'); g.addColorStop(1, 'rgba(160,160,155,0.0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = MAXANISO;
+  return t;
+}
 {
   let seed = 777;
   const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
-  const rockGeo = new THREE.DodecahedronGeometry(1, 0);
-  const rocks = new THREE.InstancedMesh(rockGeo, new THREE.MeshStandardMaterial({ color: 0x8d8a84, roughness: 1, flatShading: true }), 380);
+  const rockMat = new THREE.MeshStandardMaterial({ map: makeRockTexture(), vertexColors: true, roughness: 0.95, metalness: 0.0, color: 0xffffff });
+  const variants = [makeLunarRock(11, 3, 1.0, 2), makeLunarRock(23, 3, 0.8, 3), makeLunarRock(37, 3, 1.2, 1), makeLunarRock(51, 2, 0.9, 2)];
+  const counts = [120, 110, 100, 260];
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), sc = new THREE.Vector3(), p = new THREE.Vector3();
-  let n = 0, tries = 0;
-  while (n < 380 && tries < 5000) {
-    tries++;
-    const x = (rnd() * 2 - 1) * (HALF_X - 2), z = (rnd() * 2 - 1) * (HALF_Z - 2);
-    if (Math.hypot(x, z) < 6) continue; // keep touchdown clear
-    const s = 0.12 + Math.pow(rnd(), 3) * 0.75;
-    p.set(x, heightAt(x, z) + s * 0.35, z);
-    e.set(rnd() * 3, rnd() * 3, rnd() * 3); q.setFromEuler(e);
-    sc.set(s * (0.8 + rnd() * 0.5), s * (0.6 + rnd() * 0.4), s * (0.8 + rnd() * 0.5));
-    m.compose(p, q, sc); rocks.setMatrixAt(n++, m);
-  }
-  rocks.count = n;
-  scene.add(rocks);
+  variants.forEach((g, vi) => {
+    const cobble = vi === 3;
+    const mesh = new THREE.InstancedMesh(g, rockMat, counts[vi]);
+    let n = 0, tries = 0;
+    while (n < counts[vi] && tries < 20000) {
+      tries++;
+      let x: number, z: number;
+      if (cobble && rnd() < 0.55) {
+        const a = rnd() * Math.PI * 2, d = 3 + Math.sqrt(rnd()) * 40;
+        x = Math.cos(a) * d; z = Math.sin(a) * d;
+      } else { x = (rnd() * 2 - 1) * (HALF_X - 2); z = (rnd() * 2 - 1) * (HALF_Z - 2); }
+      if (Math.hypot(x, z) < (cobble ? 2.5 : 6)) continue;
+      const s = cobble ? 0.06 + Math.pow(rnd(), 2) * 0.16 : 0.28 + Math.pow(rnd(), 2.2) * 0.95;
+      const sy = s * (0.65 + rnd() * 0.35);
+      p.set(x, heightAt(x, z) + sy * 0.22, z); // sunk ~25% (geometry half-height ~0.75)
+      e.set((rnd() - 0.5) * 0.5, rnd() * Math.PI * 2, (rnd() - 0.5) * 0.5); q.setFromEuler(e);
+      sc.set(s * (0.85 + rnd() * 0.4), sy, s * (0.85 + rnd() * 0.4));
+      m.compose(p, q, sc); mesh.setMatrixAt(n++, m);
+    }
+    mesh.count = n;
+    scene.add(mesh);
+  });
 }
 
 // ---------- sky: stars, sun, earth ----------
@@ -356,15 +520,12 @@ const hudCtx = hudCanvas.getContext('2d')!;
 const hudTex = new THREE.CanvasTexture(hudCanvas);
 hudTex.colorSpace = THREE.SRGBColorSpace;
 hudTex.anisotropy = 4;
-const hudPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 0.31), new THREE.MeshBasicMaterial({ map: hudTex, transparent: true }));
-hudPanel.position.set(0, -0.33, -0.95);
-hudPanel.rotation.x = -0.42;
-dash.add(hudPanel);
-{
-  const dashBody = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.03, 0.36), new THREE.MeshStandardMaterial({ color: 0x15171b, roughness: 0.9, metalness: 0.1 }));
-  dashBody.position.set(0, -0.50, -0.95); dashBody.rotation.x = -0.42;
-  dash.add(dashBody);
-}
+const hudPanel = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 0.95), new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthWrite: false, depthTest: false }));
+hudPanel.renderOrder = 999;
+// sky visor HUD: attached to the camera so it stays in the upper line of sight in VR and on desktop
+hudPanel.position.set(0, 0.66, -2.8);
+hudPanel.rotation.x = -0.08;
+camera.add(hudPanel);
 
 // ---------- state ----------
 let rx = 0, rz = 0, heading = 0; // face north (-z), toward the low Sun and Earth; the crater rim is behind
@@ -457,18 +618,24 @@ function edge(id: string, i: number, pressed: boolean) {
 const dz = (v: number) => (Math.abs(v) < 0.15 ? 0 : v);
 
 let snapCooldown = 0;
+function stickAxes(gp: Gamepad): [number, number] {
+  const a = gp.axes;
+  const p01 = Math.hypot(a[0] ?? 0, a[1] ?? 0), p23 = Math.hypot(a[2] ?? 0, a[3] ?? 0);
+  return p23 >= p01 && a.length >= 4 ? [a[2] ?? 0, a[3] ?? 0] : [a[0] ?? 0, a[1] ?? 0];
+}
 function pollXR(dt: number): { throttle: number; steer: number } {
   let throttle = 0, steer = 0;
   const session = renderer.xr.getSession();
   if (!session) return { throttle, steer };
-  for (const src of session.inputSources) {
-    const gp = src.gamepad;
-    if (!gp) continue;
-    const id = src.handedness;
-    const ax = gp.axes.length >= 4 ? 2 : 0, ay = gp.axes.length >= 4 ? 3 : 1;
-    const x = dz(gp.axes[ax] ?? 0), y = dz(gp.axes[ay] ?? 0);
-    if (id === 'left') { throttle += -y; steer += -x; }
-    if (id === 'right') {
+  const pads: { id: XRHandedness; gp: Gamepad }[] = [];
+  for (const src of session.inputSources) if (src.gamepad) pads.push({ id: src.handedness, gp: src.gamepad });
+  const hasLeft = pads.some((p) => p.id === 'left');
+  for (const { id, gp } of pads) {
+    const [sx, sy] = stickAxes(gp);
+    const x = dz(sx), y = dz(sy);
+    const drives = id !== 'right' || !hasLeft;
+    if (drives) { throttle += -y; steer += -x; }
+    if (id === 'right' && hasLeft) {
       if (snapCooldown > 0) snapCooldown -= dt;
       if (Math.abs(x) > 0.7 && snapCooldown <= 0) { lookYaw -= Math.sign(x) * THREE.MathUtils.degToRad(30); snapCooldown = 0.35; }
       if (Math.abs(x) < 0.3) snapCooldown = 0;
@@ -477,10 +644,9 @@ function pollXR(dt: number): { throttle: number; steer: number } {
     const b = gp.buttons;
     const trig = !!b[0]?.pressed;
     const squeeze = !!b[1]?.pressed;
-    const bA = !!b[4]?.pressed; // A / X
-    const bB = !!b[5]?.pressed; // B / Y
-    if (edge(id + 't', 0, trig) || (id === 'right' && edge(id, 4, bA))) toggleOverlay();
-    if (id === 'left' && edge(id, 4, bA)) toggleOverlay();
+    const bA = !!b[4]?.pressed;
+    const bB = !!b[5]?.pressed;
+    if (edge(id + 't', 0, trig) || edge(id, 4, bA)) toggleOverlay();
     if (edge(id, 5, bB)) cycleSpeed();
     if (edge(id + 's', 1, squeeze)) cycleView();
   }
@@ -489,39 +655,77 @@ function pollXR(dt: number): { throttle: number; steer: number } {
 
 // ---------- HUD ----------
 let hudTimer = 0;
+const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+let turnState = 0;
 function drawHUD(fps: number) {
   const ctx = hudCtx, W = hudCanvas.width, H = hudCanvas.height;
   const s = slopeAt(rx, rz);
   const status = s > NOGO ? 'NO-GO' : s > CAUTION ? 'CAUTION' : 'GO';
-  const col = s > NOGO ? '#ff3b3b' : s > CAUTION ? '#ffb020' : '#39e06a';
+  const col = s > NOGO ? '#ff4a4a' : s > CAUTION ? '#ffc040' : '#3dff78';
+  const hdg = ((THREE.MathUtils.radToDeg(-heading) % 360) + 360) % 360;
+  const card = COMPASS[Math.round(hdg / 22.5) % 16];
   ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = 'rgba(4,10,24,0.88)';
-  ctx.beginPath(); ctx.roundRect(4, 4, W - 8, H - 8, 26); ctx.fill();
-  ctx.lineWidth = 6; ctx.strokeStyle = '#2f55e0'; ctx.stroke();
-  ctx.textBaseline = 'top';
-  ctx.font = 'bold 64px system-ui, sans-serif';
-  ctx.fillStyle = col;
-  ctx.fillText(status + (s > NOGO ? '  >15°' : s > CAUTION ? '  12–15°' : '  ≤15°'), 34, 22);
-  if (blocked) { ctx.fillStyle = '#ff3b3b'; ctx.font = 'bold 40px system-ui, sans-serif'; ctx.fillText('HOLD — NO-GO AHEAD', 560, 36); }
-  const hdg = ((THREE.MathUtils.radToDeg(-heading) % 360) + 360) % 360; // heading 0 = north, clockwise
-  const rows: [string, string][] = [
-    ['GROUND SLOPE', s.toFixed(1) + '°'],
-    ['PITCH / ROLL', THREE.MathUtils.radToDeg(chassisPitch).toFixed(1) + '° / ' + THREE.MathUtils.radToDeg(chassisRoll).toFixed(1) + '°'],
-    ['SPEED', (Math.abs(curSpeed)).toFixed(2) + ' m/s  (max ' + SPEEDS[speedIdx].toFixed(1) + ')'],
-    ['HEADING', hdg.toFixed(0).padStart(3, '0') + '°'],
-    ['ELEVATION', (heightAt(rx, rz) + E0).toFixed(1) + ' m MOON_ME'],
-    ['FROM TOUCHDOWN', Math.hypot(rx - spawn.x, rz - spawn.z).toFixed(1) + ' m'],
+  ctx.fillStyle = 'rgba(4, 12, 28, 0.42)';
+  ctx.beginPath(); ctx.roundRect(4, 4, W - 8, H - 8, 22); ctx.fill();
+  ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(80, 220, 255, 0.9)';
+  ctx.shadowColor = 'rgba(60, 200, 255, 0.8)'; ctx.shadowBlur = 10;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  const tapeTop = 14, tapeH = 92, cx = W / 2, pxPerDeg = 5.2;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(20, tapeTop, W - 40, tapeH); ctx.clip();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const base = Math.round(hdg / 5) * 5;
+  for (let d = -110; d <= 110; d += 5) {
+    const raw = base + d;
+    const deg = ((raw % 360) + 360) % 360;
+    const x = cx + (raw - hdg) * pxPerDeg;
+    if (x < 10 || x > W - 10) continue;
+    const major = deg % 45 === 0, mid = deg % 15 === 0;
+    ctx.strokeStyle = 'rgba(140, 230, 255, 0.95)'; ctx.lineWidth = major ? 3 : 2;
+    ctx.beginPath(); ctx.moveTo(x, tapeTop + tapeH - 6); ctx.lineTo(x, tapeTop + tapeH - (major ? 30 : mid ? 22 : 14)); ctx.stroke();
+    if (major) { ctx.fillStyle = '#ffffff'; ctx.font = 'bold 34px system-ui, sans-serif'; ctx.fillText(COMPASS[(deg / 22.5) % 16], x, tapeTop + 26); }
+    else if (mid) { ctx.fillStyle = '#bfefff'; ctx.font = '22px system-ui, sans-serif'; ctx.fillText(String(deg), x, tapeTop + 28); }
+  }
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(80, 220, 255, 0.6)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(20, tapeTop + tapeH); ctx.lineTo(W - 20, tapeTop + tapeH); ctx.stroke();
+  ctx.fillStyle = '#ffe45c';
+  ctx.beginPath(); ctx.moveTo(cx, tapeTop + tapeH - 2); ctx.lineTo(cx - 14, tapeTop + tapeH + 18); ctx.lineTo(cx + 14, tapeTop + tapeH + 18); ctx.closePath(); ctx.fill();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.font = 'bold 34px system-ui, sans-serif'; ctx.fillStyle = '#ffe45c';
+  ctx.fillText(hdg.toFixed(0).padStart(3, '0') + '° ' + card, cx, tapeTop + tapeH + 20);
+
+  let banner: string, bcol = '#ffffff';
+  const spd = Math.abs(curSpeed);
+  if (blocked) { banner = 'HOLD — NO-GO SLOPE AHEAD'; bcol = '#ff4a4a'; }
+  else if (spd < 0.03 && Math.abs(turnState) > 0.2) banner = turnState > 0 ? 'TURNING LEFT' : 'TURNING RIGHT';
+  else if (spd < 0.03) { banner = 'STOPPED · READY'; bcol = '#bfefff'; }
+  else if (curSpeed < 0) banner = 'REVERSING · ' + spd.toFixed(1) + ' m/s · HDG ' + card;
+  else banner = 'DRIVING ' + card + ' (' + hdg.toFixed(0).padStart(3, '0') + '°) · ' + spd.toFixed(1) + ' m/s';
+  if (!blocked && spd >= 0.03 && Math.abs(turnState) > 0.2) banner += turnState > 0 ? ' · TURNING LEFT' : ' · TURNING RIGHT';
+  ctx.font = 'bold 44px system-ui, sans-serif'; ctx.fillStyle = bcol;
+  ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 6;
+  ctx.fillText(banner, cx, 166);
+
+  ctx.textAlign = 'left';
+  const stats: [string, string, string][] = [
+    ['STATUS', status + (s > NOGO ? ' >15°' : s > CAUTION ? ' 12–15°' : ' ≤15°'), col],
+    ['SLOPE', s.toFixed(1) + '°', '#ffffff'],
+    ['PITCH / ROLL', THREE.MathUtils.radToDeg(chassisPitch).toFixed(1) + '° / ' + THREE.MathUtils.radToDeg(chassisRoll).toFixed(1) + '°', '#ffffff'],
+    ['ELEVATION', (heightAt(rx, rz) + E0).toFixed(1) + ' m', '#ffffff'],
+    ['FROM TOUCHDOWN', Math.hypot(rx - spawn.x, rz - spawn.z).toFixed(1) + ' m', '#ffffff'],
+    ['SPEED LIMIT', SPEEDS[speedIdx].toFixed(1) + ' m/s', '#ffffff'],
   ];
-  ctx.font = '38px system-ui, sans-serif';
-  rows.forEach(([k, v], i) => {
-    const y = 104 + i * 50;
-    ctx.fillStyle = '#8fa6e6'; ctx.fillText(k, 34, y);
-    ctx.fillStyle = '#ffffff'; ctx.fillText(v, 420, y);
+  stats.forEach(([k, v, c], i) => {
+    const colX = 40 + (i % 3) * 330, y = 240 + Math.floor(i / 3) * 100;
+    ctx.font = '24px system-ui, sans-serif'; ctx.fillStyle = '#8fe6ff'; ctx.fillText(k, colX, y);
+    ctx.font = 'bold 40px system-ui, sans-serif'; ctx.fillStyle = c; ctx.fillText(v, colX, y + 30);
   });
-  ctx.font = '26px system-ui, sans-serif'; ctx.fillStyle = '#9fb2e8';
-  ctx.fillText('L-stick drive · R-stick look · Trigger/A overlay · B/X speed · Grip view', 34, H - 44);
-  ctx.fillStyle = overlayOn ? '#39e06a' : '#6677aa';
-  ctx.fillText(overlayOn ? 'OVERLAY ON' : 'OVERLAY OFF', W - 210, 40);
+  ctx.font = '22px system-ui, sans-serif'; ctx.fillStyle = '#bfefff';
+  ctx.fillText('L-stick drive · R-stick look · Trigger/A overlay · B/Y speed · Grip view' + (overlayOn ? '  · OVERLAY ON' : ''), 40, H - 44);
+  ctx.shadowBlur = 0;
   void fps;
   hudTex.needsUpdate = true;
 }
@@ -558,6 +762,7 @@ renderer.setAnimationLoop(() => {
   // steering: yaw rate scales with speed sign; allow pivot when nearly stopped
   const turn = steer * dt * (Math.abs(curSpeed) > 0.05 ? 0.9 * Math.sign(curSpeed || 1) : 0.8);
   heading += turn;
+  turnState = steer;
 
   blocked = false;
   if (curSpeed !== 0) {
@@ -583,12 +788,7 @@ renderer.setAnimationLoop(() => {
     headYaw.rotation.set(0, 0, 0);
     camera.rotation.set(lookPitch, lookYaw, 0, 'YXZ');
   }
-  dash.visible = viewIdx === 0;
-  if (viewIdx !== 0) {
-    // show HUD low in non-cockpit views too
-    dash.visible = true;
-    hudPanel.position.set(0, viewIdx === 1 ? -0.62 : -0.62, viewIdx === 1 ? -1.3 : -1.7);
-  } else hudPanel.position.set(0, -0.33, -0.95);
+  dash.visible = false;
 
   hudTimer += dt;
   if (hudTimer > 0.1) { hudTimer = 0; drawHUD(fpsAvg); }
