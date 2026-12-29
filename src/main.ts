@@ -329,7 +329,7 @@ const rockList: number[] = []; // v5 HUD: x, z, size(m) of real rock instances
       e.set((rnd() - 0.5) * 0.5, rnd() * Math.PI * 2, (rnd() - 0.5) * 0.5); q.setFromEuler(e);
       sc.set(s * (0.85 + rnd() * 0.4), sy, s * (0.85 + rnd() * 0.4));
       m.compose(p, q, sc); mesh.setMatrixAt(n++, m);
-      rockList.push(x, z, s * 1.5);
+      rockList.push(x, z, s * 1.5, 0.97 * sy); // v6: 4th = rock top height above local ground
     }
     mesh.count = n;
     scene.add(mesh);
@@ -523,6 +523,17 @@ const proceduralParts: THREE.Object3D[] = [];
 for (const c of chassis.children) proceduralParts.push(c);
 for (const c of rover.children) if (c !== chassis && c !== cameraRig) proceduralParts.push(c);
 let glbRoverLoaded = false;
+let solarAz: THREE.Object3D | null = null, solarEl: THREE.Object3D | null = null;
+let solarReady = false;
+const solarPts: number[] = [];
+let solarAzCur = 0, solarElCur = 0;
+let _dbgBest: number[] = []; // radians, offsets from rest pose
+let solarAzDeg = 0, solarElDeg = 0, solarCosLoss = 0, solarClamped = false;
+// rest panel normal in model frame (before model yaw): blanket normal blender (0,-0.906,0.423) -> glTF (0,0.423,0.906)
+const SOLAR_REST_N = new THREE.Vector3(0, 0.423, 0.906).normalize();
+const SOLAR_AZ_PIVOT = new THREE.Vector3(-0.9915, 0, 0); // model frame (glTF), azimuth pivot
+const SOLAR_EL_PIVOT = new THREE.Vector3(-0.9915, 0.8495, 0);
+
 {
   const pmrem = new THREE.PMREMGenerator(renderer);
   scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -570,6 +581,29 @@ const onRover = (gltf: { scene: THREE.Group }) => {
   });
   for (const p of proceduralParts) p.visible = false;
   chassis.add(model);
+  // v6: solar tracking nodes (azimuth about vertical, elevation about lateral hinge)
+  solarAz = model.getObjectByName('SolarAzimuth') ?? null;
+  solarEl = model.getObjectByName('SolarElevation') ?? null;
+  if (solarAz && solarEl) {
+    model.updateMatrixWorld(true);
+    const elMesh = model.getObjectByName('Solar_Elevation_Mesh');
+    if (elMesh) {
+      const inv = new THREE.Matrix4().copy(model.matrixWorld).invert();
+      const v = new THREE.Vector3();
+      elMesh.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh) return;
+        const pos = m.geometry.attributes.position;
+        const step = Math.max(1, Math.floor(pos.count / 220));
+        for (let i = 0; i < pos.count; i += step) {
+          v.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld).applyMatrix4(inv);
+          solarPts.push(v.x, v.y, v.z);
+        }
+      });
+      // rest panel normal from geometry: use known rest normal (scene frame) computed from blanket
+    }
+    solarReady = true;
+  }
   glbRoverLoaded = true;
   (window as unknown as { __roverTris: number }).__roverTris = tris;
 };
@@ -579,12 +613,15 @@ const onRover = (gltf: { scene: THREE.Group }) => {
 const dash = new THREE.Group();
 cameraRig.add(dash);
 const hudCanvas = document.createElement('canvas');
-hudCanvas.width = 1024; hudCanvas.height = 512;
+hudCanvas.width = 2048; hudCanvas.height = 768; // v6: wide, high-res HUD
 const hudCtx = hudCanvas.getContext('2d')!;
 const hudTex = new THREE.CanvasTexture(hudCanvas);
 hudTex.colorSpace = THREE.SRGBColorSpace;
 hudTex.anisotropy = 4;
-const hudPanel = new THREE.Mesh(new THREE.PlaneGeometry(1.9, 0.95), new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthWrite: false, depthTest: false }));
+// v6: HUD is a curved visor band (cylinder arc ±45°) centred on the eye axis, so the edges face the viewer and stay readable.
+const HUD_R = 2.8, HUD_ARC = THREE.MathUtils.degToRad(90), HUD_H = HUD_R * HUD_ARC * 768 / 2048;
+const hudPanel = new THREE.Mesh(new THREE.CylinderGeometry(HUD_R, HUD_R, HUD_H, 64, 1, true, Math.PI - HUD_ARC / 2, HUD_ARC), new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthWrite: false, depthTest: false, side: THREE.BackSide }));
+hudTex.wrapS = THREE.RepeatWrapping; hudTex.repeat.x = -1; hudTex.offset.x = 1; // seen from inside: un-mirror
 hudPanel.renderOrder = 999;
 // sky visor HUD: attached to the camera so it stays in the upper line of sight in VR and on desktop
 // v3: HUD lives in headYaw (rover-forward frame), NOT on `camera` — in WebXR the
@@ -599,11 +636,11 @@ function placeHud() {
     const target = viewIdx === 0 ? 1.35 : viewIdx === 1 ? 2.2 : 2.0;
     const baseY = viewIdx === 0 ? 0.62 : viewIdx === 1 ? -0.62 : 5.0;
     cameraRig.position.set(0, target - localHeadY, baseY); // absolute, non-accumulating
-    hudPanel.position.set(0, localHeadY + 0.38, -2.6);
-    hudPanel.rotation.set(-0.14, 0, 0);
+    hudPanel.position.set(0, localHeadY + 0.30, 0);
+    hudPanel.rotation.set(0, 0, 0);
   } else {
-    hudPanel.position.set(0, 0.5, -2.8);
-    hudPanel.rotation.set(-0.1, 0, 0);
+    hudPanel.position.set(0, 0.30, 0);
+    hudPanel.rotation.set(0, 0, 0);
   }
 }
 
@@ -650,6 +687,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'c') cycleView();
   if (k === 'r') reset();
   if (k === 'h') cycleHudMode();
+  if (k === 'f') toggleAvoid();
 });
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
 
@@ -733,10 +771,11 @@ function pollXR(dt: number): { throttle: number; steer: number } {
     const squeeze = !!b[1]?.pressed;
     const bA = !!b[4]?.pressed;
     const bB = !!b[5]?.pressed;
-    if (edge(id + 't', 0, trig) || edge(id, 4, bA)) toggleOverlay();
+    if (edge(id + 't', 0, trig) || (id !== 'left' && edge(id, 4, bA))) toggleOverlay(); // left X reserved for hazard-avoid
     if (edge(id, 5, bB)) cycleSpeed();
     if (edge(id + 's', 1, squeeze)) cycleView();
     if (edge(id + 'k', 3, !!b[3]?.pressed)) cycleHudMode(); // thumbstick click
+    if (id === 'left' && edge(id + 'x', 4, !!b[4]?.pressed)) toggleAvoid(); // left X
   }
   return { throttle: THREE.MathUtils.clamp(throttle, -1, 1), steer: THREE.MathUtils.clamp(steer, -1, 1) };
 }
@@ -752,10 +791,10 @@ const GRID = 10;
 const gridMap = new Map<number, number[]>();
 const gkey = (gx: number, gz: number) => (gx + 512) * 4096 + (gz + 512);
 {
-  for (let i = 0; i < rockList.length; i += 3) {
+  for (let i = 0; i < rockList.length; i += 4) {
     const k = gkey(Math.floor(rockList[i] / GRID), Math.floor(rockList[i + 1] / GRID));
     let a = gridMap.get(k); if (!a) { a = []; gridMap.set(k, a); }
-    a.push(i / 3);
+    a.push(i / 4);
   }
 }
 // hazard samples from terrain.json slope field: NO-GO cells (>15 deg), subsampled every 2nd cell (6 m)
@@ -789,10 +828,10 @@ function nearestRock(aheadOnly: boolean, maxR: number) {
   for (let gx = gx0 - R; gx <= gx0 + R; gx++) for (let gz = gz0 - R; gz <= gz0 + R; gz++) {
     const a = gridMap.get(gkey(gx, gz)); if (!a) continue;
     for (let j = 0; j < a.length; j++) {
-      const i = a[j], dx = rockList[i * 3] - rx, dz = rockList[i * 3 + 1] - rz;
+      const i = a[j], dx = rockList[i * 4] - rx, dz = rockList[i * 4 + 1] - rz;
       const d = Math.hypot(dx, dz);
       if (d > maxR || d < 0.5) continue;
-      if (aheadOnly && rockList[i * 3 + 2] < 0.3) continue;
+      if (aheadOnly && rockList[i * 4 + 2] < 0.3) continue;
       if (aheadOnly) { const f = dx * fx + dz * fz; if (f <= 0 || Math.abs(dx * fz - dz * fx) > f * 0.7) continue; }
       if (d < qRock.d) { qRock.d = d; qRock.i = i; }
     }
@@ -825,7 +864,7 @@ const labelCanvas: HTMLCanvasElement[] = [];
 const labelTex: THREE.CanvasTexture[] = [];
 const labelLast: string[] = [];
 for (let i = 0; i < LABEL_N; i++) {
-  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 96;
+  const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 192;
   const tx = new THREE.CanvasTexture(cv); tx.colorSpace = THREE.SRGBColorSpace;
   const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tx, transparent: true, depthWrite: false, depthTest: false }));
   sp.renderOrder = 998; sp.visible = false; sp.scale.set(6, 1.125, 1);
@@ -837,22 +876,23 @@ function setLabel(i: number, text: string, x: number, y: number, z: number, dist
   if (labelLast[i] !== text + color) {
     labelLast[i] = text + color;
     const c = labelCanvas[i].getContext('2d')!;
-    c.clearRect(0, 0, 512, 96);
+    c.clearRect(0, 0, 1024, 192);
     c.strokeStyle = color; c.lineWidth = 3;
     c.shadowColor = color; c.shadowBlur = 8;
     // corner brackets
-    const L = 18, x0 = 6, y0 = 6, x1 = 506, y1 = 90;
+    const L = 36, x0 = 12, y0 = 12, x1 = 1012, y1 = 180;
     c.beginPath();
     c.moveTo(x0, y0 + L); c.lineTo(x0, y0); c.lineTo(x0 + L, y0);
     c.moveTo(x1 - L, y0); c.lineTo(x1, y0); c.lineTo(x1, y0 + L);
     c.moveTo(x1, y1 - L); c.lineTo(x1, y1); c.lineTo(x1 - L, y1);
     c.moveTo(x0 + L, y1); c.lineTo(x0, y1); c.lineTo(x0, y1 - L);
     c.stroke();
-    c.font = 'bold 34px "Courier New", monospace'; c.fillStyle = color; c.textAlign = 'center'; c.textBaseline = 'middle';
-    c.fillText(text, 256, 50);
+    c.lineWidth = 10; c.strokeStyle = 'rgba(0,0,0,0.85)'; c.lineJoin = 'round'; c.font = 'bold 84px "Courier New", monospace'; c.strokeText(text, 512, 100);
+    c.font = 'bold 84px "Courier New", monospace'; c.fillStyle = color; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillText(text, 512, 100);
   }
-  sp.position.set(x, y, z);
-  const sc = THREE.MathUtils.clamp(dist * 0.30, 4.0, 60) * size;
+  sp.position.set(x, y - 0.35 * size, z);
+  const sc = THREE.MathUtils.clamp(dist * 0.22, 3.2, 45) * size;
   sp.scale.set(sc, sc * 96 / 512, 1);
   (sp.material as THREE.SpriteMaterial).opacity = THREE.MathUtils.clamp(1.15 - dist / 110, 0.25, 1);
   sp.visible = true;
@@ -878,9 +918,9 @@ function updateLabels() {
     const a = gridMap.get(gkey(gx, gz)); if (!a) continue;
     for (let j = 0; j < a.length; j++) cand.push(a[j]);
   }
-  cand.sort((a, b) => Math.hypot(rockList[a * 3] - rx, rockList[a * 3 + 1] - rz) - Math.hypot(rockList[b * 3] - rx, rockList[b * 3 + 1] - rz));
+  cand.sort((a, b) => Math.hypot(rockList[a * 4] - rx, rockList[a * 4 + 1] - rz) - Math.hypot(rockList[b * 4] - rx, rockList[b * 4 + 1] - rz));
   for (let j = 0; j < cand.length && n < 3; j++) {
-    const i = cand[j], x = rockList[i * 3], z = rockList[i * 3 + 1], size = rockList[i * 3 + 2];
+    const i = cand[j], x = rockList[i * 4], z = rockList[i * 4 + 1], size = rockList[i * 4 + 2];
     const d = Math.hypot(x - rx, z - rz);
     if (d > 60 || size < 0.35) continue;
     const y = heightAt(x, z) + size * 0.6 + 0.6;
@@ -912,7 +952,7 @@ function updateLabels() {
 
 function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: number) {
   ctx.save();
-  ctx.strokeStyle = 'rgba(93,255,154,0.75)'; ctx.lineWidth = 1.5;
+  ctx.strokeStyle = 'rgba(93,255,154,0.75)'; ctx.lineWidth = 3;
   ctx.shadowColor = 'rgba(93,255,154,0.7)'; ctx.shadowBlur = 6;
   const rings = [10, 25, 50, 100];
   for (const r of rings) {
@@ -921,7 +961,7 @@ function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: n
   }
   ctx.beginPath(); ctx.moveTo(cx - rad, cy); ctx.lineTo(cx + rad, cy); ctx.moveTo(cx, cy - rad); ctx.lineTo(cx, cy + rad); ctx.stroke();
   ctx.shadowBlur = 0;
-  ctx.font = '14px "Courier New", monospace'; ctx.fillStyle = 'rgba(160,255,200,0.9)'; ctx.textAlign = 'left';
+  ctx.font = 'bold 26px "Courier New", monospace'; ctx.fillStyle = 'rgba(160,255,200,0.9)'; ctx.textAlign = 'left';
   for (const r of rings) ctx.fillText(r + '', cx + 3, cy - rad * r / 100 + 14);
   // heading-up: rotate world offsets by heading
   const ch = Math.cos(heading), sh = Math.sin(heading);
@@ -935,7 +975,7 @@ function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: n
     if (shape === 0) { ctx.beginPath(); ctx.arc(px, py, sz, 0, Math.PI * 2); ctx.fill(); }
     else { ctx.fillRect(px - sz, py - sz, sz * 2, sz * 2); }
   };
-  for (let i = 0; i < rockList.length; i += 3) if (rockList[i + 2] >= 0.3) plot(rockList[i], rockList[i + 1], 'rgba(111,240,255,0.9)', 2.2, 0);
+  for (let i = 0; i < rockList.length; i += 4) if (rockList[i + 2] >= 0.3) plot(rockList[i], rockList[i + 1], 'rgba(111,240,255,0.9)', 2.2, 0);
   for (let i = 0; i < hazX.length; i++) plot(hazX[i], hazZ[i], 'rgba(255,90,90,0.55)', 1.6, 1);
   // rover symbol
   ctx.fillStyle = GREEN; ctx.beginPath(); ctx.moveTo(cx, cy - 8); ctx.lineTo(cx - 6, cy + 6); ctx.lineTo(cx + 6, cy + 6); ctx.closePath(); ctx.fill();
@@ -946,6 +986,16 @@ function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: n
 let hudTimer = 0;
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
 let turnState = 0;
+function hudText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, font: string, color: string, align: CanvasTextAlign = 'left') {
+  ctx.font = font; ctx.textAlign = align;
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = 8; ctx.strokeStyle = 'rgba(0,0,0,0.82)';
+  ctx.shadowBlur = 0;
+  ctx.strokeText(text, x, y);
+  ctx.shadowColor = 'rgba(60,255,140,0.8)'; ctx.shadowBlur = 10;
+  ctx.fillStyle = color; ctx.fillText(text, x, y);
+  ctx.shadowBlur = 0;
+}
 function drawHUD(fps: number) {
   const ctx = hudCtx, W = hudCanvas.width, H = hudCanvas.height;
   const s = slopeAt(rx, rz);
@@ -954,94 +1004,256 @@ function drawHUD(fps: number) {
   const hdg = ((THREE.MathUtils.radToDeg(-heading) % 360) + 360) % 360;
   const card = COMPASS[Math.round(hdg / 22.5) % 16];
   ctx.clearRect(0, 0, W, H);
-  if (hudMode === 2) { hudTex.needsUpdate = true; return; }
+  if (hudMode === 2) { hudTex.needsUpdate = true; updateLabels(); return; }
   const G = 'rgba(93,255,154,0.95)';
-  ctx.shadowColor = 'rgba(60,255,140,0.75)'; ctx.shadowBlur = 7;
-  ctx.lineWidth = 1.5;
-
-  // heading tape across the top
-  const tapeTop = 8, tapeH = 64, cx = W / 2, pxPerDeg = 5.2;
+  ctx.textBaseline = 'middle';
+  // heading tape across the full width (±45°)
+  const tapeTop = 4, tapeH = 104, cx = W / 2, pxPerDeg = W / 90;
   ctx.save();
-  ctx.beginPath(); ctx.rect(20, tapeTop, W - 40, tapeH); ctx.clip();
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.beginPath(); ctx.rect(0, tapeTop, W, tapeH); ctx.clip();
   const base = Math.round(hdg / 5) * 5;
-  for (let d = -110; d <= 110; d += 5) {
+  for (let d = -60; d <= 60; d += 5) {
     const raw = base + d;
     const deg = ((raw % 360) + 360) % 360;
     const x = cx + (raw - hdg) * pxPerDeg;
-    if (x < 10 || x > W - 10) continue;
+    if (x < 0 || x > W) continue;
     const major = deg % 45 === 0, mid = deg % 15 === 0;
-    ctx.strokeStyle = G; ctx.lineWidth = major ? 2 : 1.2;
-    ctx.beginPath(); ctx.moveTo(x, tapeTop + tapeH - 4); ctx.lineTo(x, tapeTop + tapeH - (major ? 24 : mid ? 17 : 10)); ctx.stroke();
-    if (major) { ctx.fillStyle = '#d8ffe8'; ctx.font = 'bold 28px "Courier New", monospace'; ctx.fillText(COMPASS[(deg / 22.5) % 16], x, tapeTop + 20); }
-    else if (mid) { ctx.fillStyle = 'rgba(170,255,205,0.9)'; ctx.font = '20px "Courier New", monospace'; ctx.fillText(String(deg).padStart(3, '0'), x, tapeTop + 22); }
+    ctx.strokeStyle = G; ctx.lineWidth = major ? 6 : 3;
+    ctx.beginPath(); ctx.moveTo(x, tapeTop + tapeH - 4); ctx.lineTo(x, tapeTop + tapeH - (major ? 38 : mid ? 26 : 15)); ctx.stroke();
+    if (major) hudText(ctx, COMPASS[(deg / 22.5) % 16], x, tapeTop + 34, 'bold 62px "Courier New", monospace', '#eafff2', 'center');
+    else if (mid) hudText(ctx, String(deg).padStart(3, '0'), x, tapeTop + 34, 'bold 46px "Courier New", monospace', 'rgba(190,255,215,0.95)', 'center');
   }
   ctx.restore();
-  ctx.strokeStyle = 'rgba(93,255,154,0.55)'; ctx.lineWidth = 1.2;
-  ctx.beginPath(); ctx.moveTo(20, tapeTop + tapeH); ctx.lineTo(W - 20, tapeTop + tapeH); ctx.stroke();
-  // heading caret + readout box
-  ctx.strokeStyle = G; ctx.lineWidth = 2;
-  ctx.strokeRect(cx - 52, tapeTop + tapeH + 4, 104, 34);
-  ctx.beginPath(); ctx.moveTo(cx, tapeTop + tapeH - 1); ctx.lineTo(cx - 9, tapeTop + tapeH - 13); ctx.lineTo(cx + 9, tapeTop + tapeH - 13); ctx.closePath(); ctx.stroke();
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = 'bold 28px "Courier New", monospace'; ctx.fillStyle = '#eafff2';
-  ctx.fillText(hdg.toFixed(0).padStart(3, '0') + ' ' + card, cx, tapeTop + tapeH + 22);
+  ctx.strokeStyle = 'rgba(93,255,154,0.75)'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(0, tapeTop + tapeH); ctx.lineTo(W, tapeTop + tapeH); ctx.stroke();
+  // heading readout box under the centre of the tape
+  ctx.strokeStyle = G; ctx.lineWidth = 4;
+  ctx.strokeRect(cx - 118, tapeTop + tapeH + 6, 236, 68);
+  ctx.beginPath(); ctx.moveTo(cx, tapeTop + tapeH - 2); ctx.lineTo(cx - 18, tapeTop + tapeH - 26); ctx.lineTo(cx + 18, tapeTop + tapeH - 26); ctx.closePath(); ctx.stroke();
+  hudText(ctx, hdg.toFixed(0).padStart(3, '0') + ' ' + card, cx, tapeTop + tapeH + 41, 'bold 58px "Courier New", monospace', '#ffffff', 'center');
 
-  // status line
+  // status banner, centred just under the heading box (upper band)
   let banner: string, bcol = GREEN;
   const spd = Math.abs(curSpeed);
-  if (blocked) { banner = 'HOLD — NO-GO SLOPE AHEAD'; bcol = RED; }
+  if (rockBlocked) { banner = 'BLOCKED · ROCK ' + rockBlockSize.toFixed(1) + 'm'; bcol = RED; }
+  else if (avoidOn && avoidStopped) { banner = 'AVOID · NO SAFE PATH'; bcol = RED; }
+  else if (blocked) { banner = 'HOLD — NO-GO SLOPE'; bcol = RED; }
   else if (spd < 0.03 && Math.abs(turnState) > 0.2) banner = turnState > 0 ? 'TURNING LEFT' : 'TURNING RIGHT';
-  else if (spd < 0.03) { banner = 'STOPPED · READY'; }
+  else if (spd < 0.03) banner = 'STOPPED · READY';
   else if (curSpeed < 0) banner = 'REVERSING · ' + spd.toFixed(1) + ' m/s';
   else banner = 'DRIVING ' + card + ' · ' + spd.toFixed(1) + ' m/s';
-  ctx.font = 'bold 30px "Courier New", monospace'; ctx.fillStyle = bcol;
-  ctx.fillText(banner, cx, 150);
-  ctx.font = 'bold 24px "Courier New", monospace';
-  ctx.fillStyle = col; ctx.fillText(status + ' ' + s.toFixed(1) + '°', cx - 250, 150);
-  ctx.fillStyle = '#ffe45c'; ctx.fillText('v5 · HUD ' + HUD_MODES[hudMode], cx + 270, 150);
-
-  // boresight
-  ctx.strokeStyle = G; ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.moveTo(cx - 26, 196); ctx.lineTo(cx - 8, 196); ctx.moveTo(cx + 8, 196); ctx.lineTo(cx + 26, 196);
-  ctx.moveTo(cx, 188); ctx.lineTo(cx, 204); ctx.stroke();
+  hudText(ctx, banner, cx, 236, 'bold 56px "Courier New", monospace', bcol, 'center');
+  hudText(ctx, status + ' ' + s.toFixed(1) + '°', cx - 400, 236, 'bold 50px "Courier New", monospace', col, 'center');
+  hudText(ctx, 'v6 · HUD ' + HUD_MODES[hudMode], cx + 470, 236, 'bold 50px "Courier New", monospace', '#ffe45c', 'center');
 
   if (hudMode === 0) {
-    drawRadar(ctx, 170, 335, 140);
-    // distance readouts (right side)
+    // LEFT column (upper-left edge): hazards and ranges
     nearestRock(true, 120);
     nearestHaz(200);
-    const lines: [string, string][] = [];
-    if (qRock.i >= 0) lines.push(['ROCK AHEAD', rockList[qRock.i * 3 + 2].toFixed(1) + 'm · ' + qRock.d.toFixed(0) + 'm · BRG ' + bearingTo(rockList[qRock.i * 3], rockList[qRock.i * 3 + 1]).toFixed(0).padStart(3, '0') + '°']);
-    else lines.push(['ROCK AHEAD', '—']);
+    const L: [string, string, string][] = [];
+    if (qRock.i >= 0) L.push(['ROCK AHEAD', rockList[qRock.i * 4 + 2].toFixed(1) + 'm · ' + qRock.d.toFixed(0) + 'm · ' + bearingTo(rockList[qRock.i * 4], rockList[qRock.i * 4 + 1]).toFixed(0).padStart(3, '0') + '°', '#eafff2']);
+    else L.push(['ROCK AHEAD', '—', '#eafff2']);
     if (qHaz.i >= 0) {
       const i = qHaz.i;
-      lines.push([hazRim[i] ? 'CRATER RIM' : 'NO-GO SLOPE', hazS[i].toFixed(0) + '° · ' + qHaz.d.toFixed(0) + 'm · BRG ' + bearingTo(hazX[i], hazZ[i]).toFixed(0).padStart(3, '0') + '°']);
-    } else lines.push(['NO-GO SLOPE', '>200 m']);
-    lines.push(['PATCH EDGE', boundaryDist().toFixed(0) + ' m']);
-    lines.push(['PITCH / ROLL', THREE.MathUtils.radToDeg(chassisPitch).toFixed(1) + '° / ' + THREE.MathUtils.radToDeg(chassisRoll).toFixed(1) + '°']);
-    lines.push(['ELEVATION', (heightAt(rx, rz) + E0).toFixed(1) + ' m']);
-    lines.push(['FROM TOUCHDOWN', Math.hypot(rx - spawn.x, rz - spawn.z).toFixed(1) + ' m']);
-    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-    lines.forEach(([k, v], i) => {
-      const y = 200 + i * 44;
-      ctx.font = '20px "Courier New", monospace'; ctx.fillStyle = 'rgba(150,255,195,0.85)'; ctx.fillText(k, 660, y);
-      ctx.font = 'bold 25px "Courier New", monospace';
-      ctx.fillStyle = k === 'CRATER RIM' || k === 'NO-GO SLOPE' ? (qHaz.i >= 0 && qHaz.d < 30 ? RED : AMBER) : '#eafff2';
-      ctx.fillText(v, 660, y + 22);
+      L.push([hazRim[i] ? 'CRATER RIM' : 'NO-GO SLOPE', hazS[i].toFixed(0) + '° · ' + qHaz.d.toFixed(0) + 'm · ' + bearingTo(hazX[i], hazZ[i]).toFixed(0).padStart(3, '0') + '°', qHaz.d < 30 ? RED : AMBER]);
+    } else L.push(['NO-GO SLOPE', '>200 m', AMBER]);
+    L.push(['PATCH EDGE', boundaryDist().toFixed(0) + ' m', '#eafff2']);
+    L.push(['FROM TOUCHDOWN', Math.hypot(rx - spawn.x, rz - spawn.z).toFixed(1) + ' m', '#eafff2']);
+    L.forEach(([k, v, c], i) => {
+      const y = 318 + i * 112;
+      hudText(ctx, k, 28, y, 'bold 38px "Courier New", monospace', 'rgba(170,255,205,0.95)');
+      hudText(ctx, v, 28, y + 50, 'bold 54px "Courier New", monospace', c);
     });
-    ctx.strokeStyle = 'rgba(93,255,154,0.5)'; ctx.lineWidth = 1.2;
-    ctx.beginPath(); ctx.moveTo(646, 190); ctx.lineTo(646, 470); ctx.stroke();
+    // RIGHT column (upper-right edge): slope / pitch / roll / elevation / solar / avoid
+    const solarTxt = solarReady ? 'AZ ' + solarAzDeg.toFixed(0).padStart(3, '0') + '° EL ' + solarElDeg.toFixed(1) + '°' : 'NO ARRAY';
+    const R: [string, string, string][] = [
+      ['SLOPE', s.toFixed(1) + '° ' + status, col],
+      ['PITCH / ROLL', THREE.MathUtils.radToDeg(chassisPitch).toFixed(1) + '° / ' + THREE.MathUtils.radToDeg(chassisRoll).toFixed(1) + '°', '#eafff2'],
+      ['ELEVATION', (heightAt(rx, rz) + E0).toFixed(1) + ' m', '#eafff2'],
+      ['SOLAR ' + (solarReady ? 'TRACKING' : ''), solarTxt, solarReady ? GREEN : AMBER],
+      ['SOLAR COS LOSS', solarReady ? solarCosLoss.toFixed(0) + '%' + (solarClamped ? ' · CLAMPED' : '') : '—', '#eafff2'],
+      ['AVOID', avoidOn ? 'ON · ' + avoidState : 'OFF', avoidOn ? (avoidState === 'STOPPED' ? RED : CYAN) : '#eafff2'],
+    ];
+    R.forEach(([k, v, c], i) => {
+      const y = 312 + i * 76;
+      hudText(ctx, k, W - 28, y, 'bold 30px "Courier New", monospace', 'rgba(170,255,205,0.95)', 'right');
+      hudText(ctx, v, W - 28, y + 40, 'bold 46px "Courier New", monospace', c, 'right');
+    });
+    // radar disc, larger, lower-left inboard of the hazard column (upper band, left of centre)
+    drawRadar(ctx, 790, 575, 165);
+    // avoid steering cue (HUD only), just under the status banner
+    if (avoidOn) {
+      const cueX = cx + THREE.MathUtils.clamp(steerCue(), -1, 1) * 170;
+      ctx.strokeStyle = CYAN; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.moveTo(cx - 180, 300); ctx.lineTo(cx + 180, 300); ctx.stroke();
+      ctx.fillStyle = avoidState === 'STOPPED' ? RED : CYAN;
+      ctx.beginPath(); ctx.moveTo(cueX, 322); ctx.lineTo(cueX - 16, 288); ctx.lineTo(cueX + 16, 288); ctx.closePath(); ctx.fill();
+    }
   } else {
-    ctx.textAlign = 'center'; ctx.font = 'bold 24px "Courier New", monospace'; ctx.fillStyle = col;
-    ctx.fillText('SLOPE ' + s.toFixed(1) + '°   P/R ' + THREE.MathUtils.radToDeg(chassisPitch).toFixed(1) + '° / ' + THREE.MathUtils.radToDeg(chassisRoll).toFixed(1) + '°   EDGE ' + boundaryDist().toFixed(0) + ' m', cx, 230);
+    hudText(ctx, 'P/R ' + THREE.MathUtils.radToDeg(chassisPitch).toFixed(1) + '° / ' + THREE.MathUtils.radToDeg(chassisRoll).toFixed(1) + '°', 28, 330, 'bold 48px "Courier New", monospace', col);
+    hudText(ctx, 'EDGE ' + boundaryDist().toFixed(0) + ' m · AVOID ' + (avoidOn ? 'ON' : 'OFF'), W - 28, 330, 'bold 48px "Courier New", monospace', '#eafff2', 'right');
   }
-  ctx.shadowBlur = 0;
-  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
-  ctx.textAlign = 'left';
   void fps;
   hudTex.needsUpdate = true;
   updateLabels();
+}
+function steerCue() { return avoidOn ? (avoidState === 'STEERING' ? avoidSteer : 0) : 0; }
+
+
+// ---------- v6: solar array sun tracking ----------
+const _sunLocal = new THREE.Vector3();
+const _qInv = new THREE.Quaternion();
+const _n = new THREE.Vector3();
+function rotZ(x: number, y: number, a: number): [number, number] { const c = Math.cos(a), s = Math.sin(a); return [x * c - y * s, x * s + y * c]; }
+function solarPoseClips(az: number, el: number): boolean {
+  // panel points in model frame; elevation about glTF Z (lateral hinge), then azimuth about glTF Y (vertical)
+  for (let i = 0; i < solarPts.length; i += 3) {
+    let x = solarPts[i], y = solarPts[i + 1], z = solarPts[i + 2];
+    // elevation: rotate (x,y) about Z axis through elevation pivot
+    const ey = y - SOLAR_EL_PIVOT.y, ez = z - SOLAR_EL_PIVOT.z;
+    const ce = Math.cos(el), se = Math.sin(el);
+    y = ey * ce - ez * se + SOLAR_EL_PIVOT.y;
+    z = ey * se + ez * ce + SOLAR_EL_PIVOT.z;
+    // azimuth: rotate (x,z) about Y through azimuth pivot. Rotation about +Y: x' = x cos + z sin, z' = -x sin + z cos
+    const ax = x - SOLAR_AZ_PIVOT.x, azz = z - SOLAR_AZ_PIVOT.z;
+    const c = Math.cos(az), sn = Math.sin(az);
+    x = ax * c + azz * sn + SOLAR_AZ_PIVOT.x;
+    z = -ax * sn + azz * c + SOLAR_AZ_PIVOT.z;
+    // deck footprint in model frame: blender x > -0.58 (after shift), |blender y| < 0.40, height > 0.62
+    if (x > -0.58 && Math.abs(z) < 0.40 && y > 0.62) return true;
+  }
+  return false;
+}
+function panelNormal(az: number, el: number, out: THREE.Vector3) {
+  // elevation about Z, then azimuth about Y
+  let x = SOLAR_REST_N.x, y = SOLAR_REST_N.y, z = SOLAR_REST_N.z;
+  { const ce = Math.cos(el), se = Math.sin(el); const y1 = y * ce - z * se, z1 = y * se + z * ce; y = y1; z = z1; }
+  const c = Math.cos(az), sn = Math.sin(az);
+  const x2 = x * c + z * sn, z2 = -x * sn + z * c;
+  out.set(x2, y, z2);
+}
+function updateSolar(dt: number) {
+  if (!solarReady || !solarAz || !solarEl) return;
+  // sun direction in model frame
+  chassis.updateMatrixWorld();
+  solarAz.parent!.getWorldQuaternion(_qInv).invert();
+  _sunLocal.copy(sunDir).applyQuaternion(_qInv).normalize();
+  // search best pose on a coarse grid then refine: maximise dot(normal, sun), excluding clipping poses
+  let bestAz = solarAzCur, bestEl = solarElCur, bestDot = -2;
+  const evalPose = (az: number, el: number) => {
+    panelNormal(az, el, _n);
+    const d = _n.dot(_sunLocal);
+    if (d > bestDot && !solarPoseClips(az, el)) { bestDot = d; bestAz = az; bestEl = el; }
+  };
+  for (let a = -180; a < 180; a += 6) for (let e = -70; e <= 70; e += 5) evalPose(THREE.MathUtils.degToRad(a), THREE.MathUtils.degToRad(e));
+  const a0 = bestAz, e0 = bestEl;
+  for (let a = -6; a <= 6; a += 1) for (let e = -5; e <= 5; e += 1) evalPose(a0 + THREE.MathUtils.degToRad(a), THREE.MathUtils.clamp(e0 + THREE.MathUtils.degToRad(e), -1.3, 1.3));
+  // rate limit ~30 deg/s, shortest azimuth path
+  const maxStep = THREE.MathUtils.degToRad(30) * dt;
+  let dAz = bestAz - solarAzCur;
+  dAz = Math.atan2(Math.sin(dAz), Math.cos(dAz));
+  solarAzCur += THREE.MathUtils.clamp(dAz, -maxStep, maxStep);
+  solarElCur += THREE.MathUtils.clamp(bestEl - solarElCur, -maxStep, maxStep);
+  solarAz.rotation.y = solarAzCur;
+  solarEl.rotation.x = solarElCur;
+  _dbgBest = [THREE.MathUtils.radToDeg(bestAz), THREE.MathUtils.radToDeg(bestEl), bestDot, dt];
+  solarAzDeg = ((THREE.MathUtils.radToDeg(solarAzCur) % 360) + 360) % 360;
+  solarElDeg = THREE.MathUtils.radToDeg(solarElCur);
+  panelNormal(solarAzCur, solarElCur, _n);
+  const cosI = THREE.MathUtils.clamp(_n.dot(_sunLocal), 0, 1);
+  solarCosLoss = (1 - cosI) * 100;
+  // ideal (unclamped) alignment check
+  solarClamped = bestDot < 0.999;
+}
+
+// ---------- v6: rock collision + hazard-avoid mode ----------
+const BELLY = 0.196; // belly clearance above local ground (m)
+const FOOT_L = 1.6444, FOOT_W = 1.4646;
+let rockBlocked = false, rockBlockSize = 0;
+let avoidOn = false;
+let avoidStopped = false;
+let avoidSteer = 0, avoidState = 'OFF'; // OFF | CLEAR | STEERING | STOPPED
+function toggleAvoid() { avoidOn = !avoidOn; }
+function rockRadius(i: number) { return rockList[i * 4 + 2] * 0.5; }
+// penetration depth of rock circle into rover footprint (oriented rectangle) at pose (px,pz,h); <=0 means clear
+function rockPenetration(i: number, px: number, pz: number, h: number): number {
+  const dx = rockList[i * 4] - px, dz = rockList[i * 4 + 1] - pz;
+  const fwd = -dx * Math.sin(h) - dz * Math.cos(h);
+  const right = dx * Math.cos(h) - dz * Math.sin(h);
+  const cf = THREE.MathUtils.clamp(fwd, -FOOT_L / 2, FOOT_L / 2);
+  const cr = THREE.MathUtils.clamp(right, -FOOT_W / 2, FOOT_W / 2);
+  const d = Math.hypot(fwd - cf, right - cr);
+  const inside = Math.abs(fwd) <= FOOT_L / 2 && Math.abs(right) <= FOOT_W / 2;
+  const r = rockRadius(i);
+  return inside ? r + d : r - d;
+}
+const qHit = { i: -1 };
+function blockingRockAt(px: number, pz: number, h: number, margin: number): number {
+  qHit.i = -1;
+  const R = 2;
+  const gx0 = Math.floor(px / GRID), gz0 = Math.floor(pz / GRID);
+  let worst = margin;
+  for (let gx = gx0 - R; gx <= gx0 + R; gx++) for (let gz = gz0 - R; gz <= gz0 + R; gz++) {
+    const a = gridMap.get(gkey(gx, gz)); if (!a) continue;
+    for (let j = 0; j < a.length; j++) {
+      const i = a[j];
+      if (rockList[i * 4 + 3] <= BELLY) continue; // under clearance: drive over
+      const pen = rockPenetration(i, px, pz, h);
+      if (pen > worst) { worst = pen; qHit.i = i; }
+    }
+  }
+  return qHit.i;
+}
+function slopeBlockedAt(px: number, pz: number, fromSlope: number) {
+  if (!inBounds(px, pz)) return true;
+  const sN = slopeAt(px, pz);
+  return sN > NOGO && sN >= fromSlope - 0.05;
+}
+// hazard-avoid: score candidate arcs
+const AVOID_LOOK = 12;
+let avoidTimer = 0;
+let avoidGoal = 0, avoidGoalSet = false, avoidWasActive = false;
+function computeAvoid(driverSteer: number, dir: number, dt: number): number {
+  avoidTimer -= dt;
+  const sHere = slopeAt(rx, rz);
+  // simulate arcs with constant curvature
+  let bestScore = -Infinity, bestSteer = driverSteer, anySafe = false;
+  let straightSafe = true;
+  const cands = [-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5, 0.75, 1];
+  for (const c of cands) {
+    let px = rx, pz = rz, h = heading, safe = true, minClear = 5, maxSlope = 0;
+    const steps = 12, ds = AVOID_LOOK / steps;
+    for (let k = 0; k < steps && safe; k++) {
+      h += c * 0.55 * (ds / 1.0) * (dir >= 0 ? 1 : -1) * 0.35 * 2.2;
+      px -= Math.sin(h) * ds * (dir >= 0 ? 1 : -1);
+      pz -= Math.cos(h) * ds * (dir >= 0 ? 1 : -1);
+      if (slopeBlockedAt(px, pz, sHere)) { safe = false; break; }
+      maxSlope = Math.max(maxSlope, slopeAt(px, pz));
+      const hit = blockingRockAt(px, pz, h, 0.0);
+      if (hit >= 0) { safe = false; break; }
+      // clearance margin
+      const gx0 = Math.floor(px / GRID), gz0 = Math.floor(pz / GRID);
+      for (let gx = gx0 - 1; gx <= gx0 + 1; gx++) for (let gz = gz0 - 1; gz <= gz0 + 1; gz++) {
+        const a = gridMap.get(gkey(gx, gz)); if (!a) continue;
+        for (let j = 0; j < a.length; j++) {
+          const i = a[j];
+          if (rockList[i * 4 + 3] <= BELLY) continue;
+          const pen = rockPenetration(i, px, pz, h);
+          minClear = Math.min(minClear, -pen);
+        }
+      }
+    }
+    if (c === 0 || Math.abs(c - driverSteer) < 0.13) { if (c === 0) straightSafe = safe; }
+    if (!safe) continue;
+    anySafe = true;
+    // prefer driver intent, clearance, low slope, small deviation
+    const score = -Math.abs(c - driverSteer) * 1.0 - Math.abs(c) * 0.15 + Math.min(minClear, 2) * 0.6 - Math.max(0, maxSlope - 10) * 0.1;
+    if (score > bestScore) { bestScore = score; bestSteer = c; }
+  }
+  if (!anySafe) { avoidState = 'STOPPED'; return 0; }
+  avoidState = Math.abs(bestSteer - driverSteer) > 0.1 ? 'STEERING' : 'CLEAR';
+  void straightSafe;
+  return bestSteer;
 }
 
 // ---------- loop ----------
@@ -1075,10 +1287,26 @@ renderer.setAnimationLoop(() => {
 
   // steering: yaw rate scales with speed sign; allow pivot when nearly stopped
   const turn = steer * dt * (Math.abs(curSpeed) > 0.05 ? 0.9 * Math.sign(curSpeed || 1) : 0.8);
-  heading += turn;
+  if (avoidOn) {
+    const dir = curSpeed < -0.02 ? -1 : 1;
+    if (!avoidGoalSet) { avoidGoal = heading; avoidGoalSet = true; }
+    if (Math.abs(steer) > 0.1) avoidGoal = heading; // driver steers: adopt the new heading as the goal
+    avoidSteer = computeAvoid(steer, dir, dt);
+    if (avoidState === 'STOPPED') { steer = 0; }
+    else if (avoidState === 'STEERING') { steer = avoidSteer; avoidWasActive = true; }
+    else if (avoidWasActive) {
+      // clear: steer back toward the driver's heading
+      let err = avoidGoal - heading; err = Math.atan2(Math.sin(err), Math.cos(err));
+      if (Math.abs(err) < 0.03) { avoidWasActive = false; steer = 0; }
+      else { steer = THREE.MathUtils.clamp(err / 0.35, -1, 1) * (dir >= 0 ? 1 : -1); avoidState = 'RESUMING'; }
+    } else steer = avoidSteer;
+  } else { avoidState = 'OFF'; avoidGoalSet = false; avoidWasActive = false; }
+  const turn2 = steer * dt * (Math.abs(curSpeed) > 0.05 ? 0.9 * Math.sign(curSpeed || 1) : 0.8);
+  heading += turn2;
   turnState = steer;
 
-  blocked = false;
+  blocked = false; rockBlocked = false; avoidStopped = false;
+  if (avoidOn && avoidState === 'STOPPED') { curSpeed = 0; }
   if (curSpeed !== 0) {
     const nx = rx - Math.sin(heading) * curSpeed * dt;
     const nz = rz - Math.cos(heading) * curSpeed * dt;
@@ -1087,11 +1315,19 @@ renderer.setAnimationLoop(() => {
     if (!inBounds(nx, nz)) { blocked = true; curSpeed = 0; }
     else if (climbingIntoNogo && sHere <= NOGO + 0.5) { blocked = true; curSpeed = 0; }
     else {
-      distance += Math.hypot(nx - rx, nz - rz);
-      rx = nx; rz = nz;
+      const hit = blockingRockAt(nx, nz, heading, 0.0);
+      const hitNow = hit >= 0 ? rockPenetration(hit, rx, rz, heading) : -1;
+      if (avoidOn && avoidState === 'STOPPED' && Math.abs(curSpeed) > 0) { blocked = true; curSpeed = 0; avoidStopped = true; }
+      else if (hit >= 0 && rockPenetration(hit, nx, nz, heading) > hitNow + 1e-4) {
+        rockBlocked = true; rockBlockSize = rockList[hit * 4 + 3]; blocked = true; curSpeed = 0;
+      } else {
+        distance += Math.hypot(nx - rx, nz - rz);
+        rx = nx; rz = nz;
+      }
     }
   }
   conform(dt);
+  updateSolar(dt);
   for (const w of wheels) w.rotation.x += (curSpeed * dt) / 0.2286;
 
   // look offsets: in VR the headset supplies orientation; apply right-stick/drag yaw offset to rig
@@ -1119,5 +1355,7 @@ window.addEventListener('resize', () => {
 
 document.getElementById('loading')!.style.display = 'none';
 (window as unknown as { __mmvr: unknown }).__mmvr = {
-  state: () => ({ rx, rz, heading, curSpeed, blocked, slope: slopeAt(rx, rz), overlayOn, viewIdx, speedIdx, fps: fpsAvg, hudMode, glbRoverLoaded, calls: renderer.info.render.calls, tris: renderer.info.render.triangles }),
+  setPose: (x: number, z: number, h: number) => { rx = x; rz = z; heading = h; curSpeed = 0; blocked = false; rockBlocked = false; conform(1); },
+  rocks: () => rockList.slice(),
+  state: () => ({ rx, rz, heading, curSpeed, blocked, slope: slopeAt(rx, rz), overlayOn, viewIdx, speedIdx, fps: fpsAvg, hudMode, glbRoverLoaded, hudPng: hudCanvas.toDataURL(), solarAzDeg, solarElDeg, solarCosLoss, solarClamped, solarPts: solarPts.length/3, dbgBest: _dbgBest, restClip: solarPoseClips(0,0), dots: (()=>{const o:string[]=[]; const n=new THREE.Vector3(); for(let a=-180;a<180;a+=30){let t=''; for(let e=-60;e<=60;e+=20){panelNormal(a*Math.PI/180,e*Math.PI/180,n); t+=n.dot(_sunLocal).toFixed(2)+' ';} o.push(a+':'+t);} return o;})(), clipSamples: (()=>{const o:string[]=[]; for(let a=-180;a<180;a+=30){let t=''; for(let e=-60;e<=60;e+=20) t+= solarPoseClips(a*Math.PI/180,e*Math.PI/180)?'X':'.'; o.push(a+':'+t);} return o.join(' ');})(), ptsSample: solarPts.slice(0,9), avoidOn, avoidState, rockBlocked, sunLocal: _sunLocal.toArray(), calls: renderer.info.render.calls, tris: renderer.info.render.triangles }),
 };
