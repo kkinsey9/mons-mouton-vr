@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { VRButton } from 'three/examples/jsm/webxr/VRButton.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 
 // ---------- terrain data ----------
@@ -532,6 +533,10 @@ const roverFail = (err: unknown) => {
   console.warn('LowArms GLB failed to load, using procedural rover', err);
 };
 const gltfLoader = new GLTFLoader();
+const dracoLoader = new DRACOLoader();
+dracoLoader.setDecoderPath(import.meta.env.BASE_URL + 'draco/');
+dracoLoader.setDecoderConfig({ type: 'js' }); // JS decoder only: no binary .wasm fetch needed
+gltfLoader.setDRACOLoader(dracoLoader);
 fetch(import.meta.env.BASE_URL + 'lowarms_rover.glb').then(async (res) => {
   if (!res.ok) throw new Error('glb http ' + res.status);
   const buf = await res.arrayBuffer();
