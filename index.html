@@ -4,14 +4,14 @@
 <meta charset="utf-8" />
 <link rel="icon" href="data:," />
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
-<title>4th Rock — Mons Mouton Rover Cockpit (VR) v5</title>
+<title>4th Rock — Mons Mouton Rover Cockpit (VR) v6</title>
 <style>
   html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#e8eefc}
   canvas{display:block;touch-action:none}
   #ui{position:fixed;left:10px;top:10px;display:flex;flex-wrap:wrap;gap:6px;z-index:5;max-width:70vw}
   #ui button{background:rgba(10,16,32,.78);color:#dfe8ff;border:1px solid #3b5bd6;border-radius:8px;padding:8px 10px;font-size:14px;cursor:pointer}
   #ui button.on{background:#1f4fd1;color:#fff}
-  #title{position:fixed;right:10px;top:10px;text-align:right;font-size:13px;color:#b9c6ea;z-index:4;text-shadow:0 1px 2px #000;pointer-events:none}
+  #title{position:fixed;right:10px;bottom:8px;text-align:right;font-size:13px;color:#b9c6ea;z-index:4;text-shadow:0 1px 2px #000;pointer-events:none}
   #title b{color:#fff;font-size:15px}
   #help{position:fixed;left:10px;bottom:10px;font-size:12px;color:#c9d3f0;background:rgba(0,0,0,.55);padding:6px 9px;border-radius:8px;z-index:4;pointer-events:none;line-height:1.45}
   #loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font-size:18px;z-index:6;background:#000}
@@ -26,8 +26,20 @@
   <button id="bView">View: Cockpit</button>
   <button id="bReset">Reset</button>
 </div>
-<div id="title"><b>4th Rock LowArms — Mons Mouton</b><br/>NASA LROC NAC 3 m/px terrain · pure terrain · <b>v5</b></div>
-<div id="help">Desktop: WASD / arrows drive · drag to look · O overlay · V speed · C view · H HUD mode · R reset<br/>Quest 2: ENTER VR · left stick drive/steer · right stick look · trigger/A overlay · B/X speed · Y grip view · thumbstick click HUD mode (full/minimal/off)</div>
+<div id="title"><b>4th Rock LowArms — Mons Mouton</b><br/>NASA LROC NAC 3 m/px terrain · pure terrain · <b style="color:#ffe45c">v6</b></div>
+<div id="help">Desktop: WASD / arrows drive · drag to look · O overlay · V speed · C view · H HUD mode · R reset<br/>Quest 2: ENTER VR · left stick drive/steer · right stick look · trigger/A overlay · B/X speed · Y grip view · thumbstick click HUD mode (full/minimal/off) · left X hazard-avoid · desktop F avoid</div>
 <script type="module" src="/src/main.ts"></script>
+<script>
+  // v6: offline-ready service worker (HTTPS / localhost only)
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    window.addEventListener('load', () => {
+      const base = location.href.split('?')[0].replace(/[^/]*$/, '');
+      navigator.serviceWorker.register(base + 'sw.js', { updateViaCache: 'none' })
+        .then((r) => { window.__swRegistered = true; r.update(); })
+        .catch((e) => console.warn('SW registration failed', e));
+    });
+  }
+</script>
 </body>
+
 </html>
