@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { VRButton } from 'three/examples/jsm/webxr/VRButton.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 
 // ---------- terrain data ----------
 interface TerrainFile {
@@ -300,10 +302,11 @@ function makeRockTexture() {
   t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = MAXANISO;
   return t;
 }
+const rockList: number[] = []; // v5 HUD: x, z, size(m) of real rock instances
 {
   let seed = 777;
   const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
-  const rockMat = new THREE.MeshStandardMaterial({ map: makeRockTexture(), vertexColors: true, roughness: 0.95, metalness: 0.0, color: 0xffffff });
+    const rockMat = new THREE.MeshStandardMaterial({ map: makeRockTexture(), vertexColors: true, roughness: 0.95, metalness: 0.0, color: 0xffffff });
   const variants = [makeLunarRock(11, 3, 1.0, 2), makeLunarRock(23, 3, 0.8, 3), makeLunarRock(37, 3, 1.2, 1), makeLunarRock(51, 2, 0.9, 2)];
   const counts = [120, 110, 100, 260];
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), sc = new THREE.Vector3(), p = new THREE.Vector3();
@@ -325,6 +328,7 @@ function makeRockTexture() {
       e.set((rnd() - 0.5) * 0.5, rnd() * Math.PI * 2, (rnd() - 0.5) * 0.5); q.setFromEuler(e);
       sc.set(s * (0.85 + rnd() * 0.4), sy, s * (0.85 + rnd() * 0.4));
       m.compose(p, q, sc); mesh.setMatrixAt(n++, m);
+      rockList.push(x, z, s * 1.5);
     }
     mesh.count = n;
     scene.add(mesh);
@@ -364,7 +368,7 @@ const sunDir = new THREE.Vector3(Math.sin(sunAz) * Math.cos(sunEl), Math.sin(sun
   }));
   sun.position.copy(sunDir).multiplyScalar(2800);
   sun.scale.setScalar(260);
-  scene.add(sun);
+  sun.name = 'sun'; scene.add(sun);
 }
 {
   // Earth low above the horizon, roughly opposite the sun
@@ -389,7 +393,7 @@ const sunDir = new THREE.Vector3(Math.sin(sunAz) * Math.cos(sunEl), Math.sin(sun
   }));
   earth.position.copy(earthDir).multiplyScalar(2800);
   earth.scale.setScalar(150);
-  scene.add(earth);
+  earth.name = 'earth'; scene.add(earth);
 }
 
 const sunLight = new THREE.DirectionalLight(0xfff6e6, 3.2);
@@ -506,12 +510,65 @@ headYaw.add(camera);
 let viewIdx = 0;
 let lookYaw = 0, lookPitch = -0.12;
 function applyView() {
-  if (viewIdx === 0) { cameraRig.position.set(0, 1.25, 0.55); }        // cockpit: behind/above hood
-  else if (viewIdx === 1) { cameraRig.position.set(0, 2.2, -0.1); }    // mast
-  else { cameraRig.position.set(0, 2.0, 4.5); }                        // chase
+  if (viewIdx === 0) { cameraRig.position.set(0, 1.32, 0.62); }        // cockpit: behind/above hood
+  else if (viewIdx === 1) { cameraRig.position.set(0, 2.35, -0.62); }    // mast
+  else { cameraRig.position.set(0, 2.3, 5.0); }                        // chase
   document.getElementById('bView')!.textContent = 'View: ' + VIEWS[viewIdx];
 }
 applyView();
+
+// ---------- v5: real Blender LowArms rover (GLB); procedural rover kept as fallback ----------
+const proceduralParts: THREE.Object3D[] = [];
+for (const c of chassis.children) proceduralParts.push(c);
+for (const c of rover.children) if (c !== chassis && c !== cameraRig) proceduralParts.push(c);
+let glbRoverLoaded = false;
+{
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.environmentIntensity = 0.55;
+  pmrem.dispose();
+}
+const roverFail = (err: unknown) => {
+  console.warn('LowArms GLB failed to load, using procedural rover', err);
+};
+const gltfLoader = new GLTFLoader();
+fetch(import.meta.env.BASE_URL + 'lowarms_rover.glb').then(async (res) => {
+  if (!res.ok) throw new Error('glb http ' + res.status);
+  const buf = await res.arrayBuffer();
+  // GitHub Pages copy may be stored as base64 text (published through a text-only API)
+  const head = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+  let data: ArrayBuffer = buf;
+  if (!(head[0] === 0x67 && head[1] === 0x6c && head[2] === 0x54 && head[3] === 0x46)) {
+    const txt = new TextDecoder().decode(buf).replace(/\s+/g, '');
+    const bin = atob(txt);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    data = u8.buffer;
+  }
+  gltfLoader.parse(data, '', onRover, roverFail);
+}, roverFail);
+const onRover = (gltf: { scene: THREE.Group }) => {
+  const model = gltf.scene;
+  model.rotation.y = Math.PI / 2; // Blender +X front -> scene -Z forward
+  let tris = 0;
+  model.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh) {
+      const g = m.geometry;
+      tris += (g.index ? g.index.count : g.attributes.position.count) / 3;
+      const mats = Array.isArray(m.material) ? m.material : [m.material];
+      for (const mm of mats) {
+        const pm = mm as THREE.MeshPhysicalMaterial;
+        if (pm.transmission && pm.transmission > 0) { pm.transmission = 0; pm.transparent = false; pm.roughness = 0.1; pm.metalness = 0.2; }
+      }
+    }
+  });
+  for (const p of proceduralParts) p.visible = false;
+  chassis.add(model);
+  glbRoverLoaded = true;
+  (window as unknown as { __roverTris: number }).__roverTris = tris;
+};
+
 
 // cockpit dash + HUD (children of rig so they follow the view)
 const dash = new THREE.Group();
@@ -535,7 +592,7 @@ function placeHud() {
     // Never read world Y here: world Y includes cameraRig.position.y and feeds back every frame.
     const localHeadY = THREE.MathUtils.clamp(renderer.xr.getCamera().position.y || 1.15, 0.5, 2.0);
     const target = viewIdx === 0 ? 1.35 : viewIdx === 1 ? 2.2 : 2.0;
-    const baseY = viewIdx === 0 ? 0.55 : viewIdx === 1 ? -0.1 : 4.5;
+    const baseY = viewIdx === 0 ? 0.62 : viewIdx === 1 ? -0.62 : 5.0;
     cameraRig.position.set(0, target - localHeadY, baseY); // absolute, non-accumulating
     hudPanel.position.set(0, localHeadY + 0.38, -2.6);
     hudPanel.rotation.set(-0.14, 0, 0);
@@ -587,6 +644,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'v') cycleSpeed();
   if (k === 'c') cycleView();
   if (k === 'r') reset();
+  if (k === 'h') cycleHudMode();
 });
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
 
@@ -673,8 +731,210 @@ function pollXR(dt: number): { throttle: number; steer: number } {
     if (edge(id + 't', 0, trig) || edge(id, 4, bA)) toggleOverlay();
     if (edge(id, 5, bB)) cycleSpeed();
     if (edge(id + 's', 1, squeeze)) cycleView();
+    if (edge(id + 'k', 3, !!b[3]?.pressed)) cycleHudMode(); // thumbstick click
   }
   return { throttle: THREE.MathUtils.clamp(throttle, -1, 1), steer: THREE.MathUtils.clamp(steer, -1, 1) };
+}
+
+
+// ---------- v5 fighter-style HUD ----------
+// Modes: 0 full, 1 minimal, 2 off. Canvas redrawn at ~12 Hz; spatial queries use a grid.
+let hudMode = 0;
+const HUD_MODES = ['FULL', 'MINIMAL', 'OFF'];
+function cycleHudMode() { hudMode = (hudMode + 1) % 3; hudPanel.visible = hudMode !== 2; for (const sp of labelPool) sp.visible = false; }
+
+const GRID = 10;
+const gridMap = new Map<number, number[]>();
+const gkey = (gx: number, gz: number) => (gx + 512) * 4096 + (gz + 512);
+{
+  for (let i = 0; i < rockList.length; i += 3) {
+    const k = gkey(Math.floor(rockList[i] / GRID), Math.floor(rockList[i + 1] / GRID));
+    let a = gridMap.get(k); if (!a) { a = []; gridMap.set(k, a); }
+    a.push(i / 3);
+  }
+}
+// hazard samples from terrain.json slope field: NO-GO cells (>15 deg), subsampled every 2nd cell (6 m)
+const hazX: number[] = [], hazZ: number[] = [], hazS: number[] = [], hazRim: boolean[] = [];
+const hazGrid = new Map<number, number[]>();
+{
+  for (let r = 0; r < ROWS; r += 2) for (let c = 0; c < COLS; c += 2) {
+    const sl = slope[r * COLS + c];
+    if (sl <= NOGO) continue;
+    const x = -HALF_X + c * CELL, z = -HALF_Z + r * CELL;
+    // crater rim heuristic: a NO-GO cell whose neighbourhood drops well below it (rim crest above a bowl)
+    let lo = Infinity;
+    for (let dr = -4; dr <= 4; dr += 2) for (let dc = -4; dc <= 4; dc += 2) {
+      const rr = r + dr, cc = c + dc;
+      if (rr < 0 || cc < 0 || rr >= ROWS || cc >= COLS) continue;
+      lo = Math.min(lo, elev[rr * COLS + cc]);
+    }
+    const i = hazX.length;
+    hazX.push(x); hazZ.push(z); hazS.push(sl); hazRim.push(elev[r * COLS + c] - lo > 2.5);
+    const k = gkey(Math.floor(x / GRID), Math.floor(z / GRID));
+    let a = hazGrid.get(k); if (!a) { a = []; hazGrid.set(k, a); }
+    a.push(i);
+  }
+}
+const qRock = { i: -1, d: Infinity, ahead: false };
+function nearestRock(aheadOnly: boolean, maxR: number) {
+  qRock.i = -1; qRock.d = Infinity;
+  const fx = -Math.sin(heading), fz = -Math.cos(heading);
+  const R = Math.ceil(maxR / GRID);
+  const gx0 = Math.floor(rx / GRID), gz0 = Math.floor(rz / GRID);
+  for (let gx = gx0 - R; gx <= gx0 + R; gx++) for (let gz = gz0 - R; gz <= gz0 + R; gz++) {
+    const a = gridMap.get(gkey(gx, gz)); if (!a) continue;
+    for (let j = 0; j < a.length; j++) {
+      const i = a[j], dx = rockList[i * 3] - rx, dz = rockList[i * 3 + 1] - rz;
+      const d = Math.hypot(dx, dz);
+      if (d > maxR || d < 0.5) continue;
+      if (aheadOnly && rockList[i * 3 + 2] < 0.3) continue;
+      if (aheadOnly) { const f = dx * fx + dz * fz; if (f <= 0 || Math.abs(dx * fz - dz * fx) > f * 0.7) continue; }
+      if (d < qRock.d) { qRock.d = d; qRock.i = i; }
+    }
+  }
+}
+const qHaz = { i: -1, d: Infinity };
+function nearestHaz(maxR: number) {
+  qHaz.i = -1; qHaz.d = Infinity;
+  const R = Math.ceil(maxR / GRID);
+  const gx0 = Math.floor(rx / GRID), gz0 = Math.floor(rz / GRID);
+  for (let gx = gx0 - R; gx <= gx0 + R; gx++) for (let gz = gz0 - R; gz <= gz0 + R; gz++) {
+    const a = hazGrid.get(gkey(gx, gz)); if (!a) continue;
+    for (let j = 0; j < a.length; j++) {
+      const i = a[j], d = Math.hypot(hazX[i] - rx, hazZ[i] - rz);
+      if (d < qHaz.d && d <= maxR) { qHaz.d = d; qHaz.i = i; }
+    }
+  }
+}
+function bearingTo(x: number, z: number) { // absolute compass bearing, deg
+  return ((THREE.MathUtils.radToDeg(Math.atan2(x - rx, -(z - rz))) % 360) + 360) % 360;
+}
+function boundaryDist() {
+  return Math.min(HALF_X - Math.abs(rx), HALF_Z - Math.abs(rz));
+}
+
+// label pool (billboards in world, positioned on real entities)
+const LABEL_N = 6;
+const labelPool: THREE.Sprite[] = [];
+const labelCanvas: HTMLCanvasElement[] = [];
+const labelTex: THREE.CanvasTexture[] = [];
+const labelLast: string[] = [];
+for (let i = 0; i < LABEL_N; i++) {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 96;
+  const tx = new THREE.CanvasTexture(cv); tx.colorSpace = THREE.SRGBColorSpace;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tx, transparent: true, depthWrite: false, depthTest: false }));
+  sp.renderOrder = 998; sp.visible = false; sp.scale.set(6, 1.125, 1);
+  scene.add(sp);
+  labelPool.push(sp); labelCanvas.push(cv); labelTex.push(tx); labelLast.push('');
+}
+function setLabel(i: number, text: string, x: number, y: number, z: number, dist: number, color: string, size: number) {
+  const sp = labelPool[i];
+  if (labelLast[i] !== text + color) {
+    labelLast[i] = text + color;
+    const c = labelCanvas[i].getContext('2d')!;
+    c.clearRect(0, 0, 512, 96);
+    c.strokeStyle = color; c.lineWidth = 3;
+    c.shadowColor = color; c.shadowBlur = 8;
+    // corner brackets
+    const L = 18, x0 = 6, y0 = 6, x1 = 506, y1 = 90;
+    c.beginPath();
+    c.moveTo(x0, y0 + L); c.lineTo(x0, y0); c.lineTo(x0 + L, y0);
+    c.moveTo(x1 - L, y0); c.lineTo(x1, y0); c.lineTo(x1, y0 + L);
+    c.moveTo(x1, y1 - L); c.lineTo(x1, y1); c.lineTo(x1 - L, y1);
+    c.moveTo(x0 + L, y1); c.lineTo(x0, y1); c.lineTo(x0, y1 - L);
+    c.stroke();
+    c.font = 'bold 34px "Courier New", monospace'; c.fillStyle = color; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillText(text, 256, 50);
+  }
+  sp.position.set(x, y, z);
+  const sc = THREE.MathUtils.clamp(dist * 0.30, 4.0, 60) * size;
+  sp.scale.set(sc, sc * 96 / 512, 1);
+  (sp.material as THREE.SpriteMaterial).opacity = THREE.MathUtils.clamp(1.15 - dist / 110, 0.25, 1);
+  sp.visible = true;
+}
+const _camPos = new THREE.Vector3(), _camDir = new THREE.Vector3(), _toT = new THREE.Vector3();
+function inView(x: number, y: number, z: number) {
+  camera.getWorldPosition(_camPos);
+  camera.getWorldDirection(_camDir);
+  _toT.set(x - _camPos.x, y - _camPos.y, z - _camPos.z).normalize();
+  return _toT.dot(_camDir) > Math.cos(THREE.MathUtils.degToRad(48));
+}
+const GREEN = '#5dff9a', AMBER = '#ffd24a', RED = '#ff5a5a', CYAN = '#6ff0ff';
+
+function updateLabels() {
+  for (const sp of labelPool) sp.visible = false;
+  if (hudMode !== 0) return;
+  let n = 0;
+  // nearest rocks (real instances), within 60 m and in view
+  const fx = -Math.sin(heading), fz = -Math.cos(heading);
+  const cand: number[] = [];
+  const R = 6, gx0 = Math.floor(rx / GRID), gz0 = Math.floor(rz / GRID);
+  for (let gx = gx0 - R; gx <= gx0 + R; gx++) for (let gz = gz0 - R; gz <= gz0 + R; gz++) {
+    const a = gridMap.get(gkey(gx, gz)); if (!a) continue;
+    for (let j = 0; j < a.length; j++) cand.push(a[j]);
+  }
+  cand.sort((a, b) => Math.hypot(rockList[a * 3] - rx, rockList[a * 3 + 1] - rz) - Math.hypot(rockList[b * 3] - rx, rockList[b * 3 + 1] - rz));
+  for (let j = 0; j < cand.length && n < 3; j++) {
+    const i = cand[j], x = rockList[i * 3], z = rockList[i * 3 + 1], size = rockList[i * 3 + 2];
+    const d = Math.hypot(x - rx, z - rz);
+    if (d > 60 || size < 0.35) continue;
+    const y = heightAt(x, z) + size * 0.6 + 0.6;
+    if (!inView(x, y, z)) continue;
+    setLabel(n++, 'ROCK ' + size.toFixed(1) + 'm · ' + d.toFixed(0) + 'm', x, y, z, d, GREEN, 1);
+  }
+  void fx; void fz;
+  nearestHaz(150);
+  if (qHaz.i >= 0 && n < LABEL_N) {
+    const i = qHaz.i, x = hazX[i], z = hazZ[i], y = heightAt(x, z) + 2.5;
+    if (inView(x, y, z)) {
+      const t = hazRim[i] ? 'CRATER RIM ' + hazS[i].toFixed(0) + '° · ' + qHaz.d.toFixed(0) + 'm' : 'NO-GO SLOPE ' + hazS[i].toFixed(0) + '° · ' + qHaz.d.toFixed(0) + 'm';
+      setLabel(n++, t, x, y, z, qHaz.d, RED, 1.3);
+    }
+  }
+  // Earth / Sun sprites, only when in view
+  const sky: [THREE.Object3D | undefined, string][] = [[scene.getObjectByName('earth'), 'EARTH'], [scene.getObjectByName('sun'), 'SUN']];
+  for (const [o, name] of sky) {
+    if (!o || n >= LABEL_N) continue;
+    if (!inView(o.position.x, o.position.y, o.position.z)) continue;
+    const az = bearingTo(o.position.x, o.position.z);
+    // place label a short way toward the sprite so it sits under it in view
+    const dx = o.position.x - rx, dz = o.position.z - rz, L = Math.hypot(dx, dz);
+    const px = rx + dx / L * 120, pz = rz + dz / L * 120;
+    const py = heightAt(rx, rz) + (o.position.y - heightAt(rx, rz)) / L * 120 - 6;
+    setLabel(n++, name + ' · BRG ' + az.toFixed(0).padStart(3, '0') + '°', px, py, pz, 60, name === 'SUN' ? AMBER : CYAN, 1.2);
+  }
+}
+
+function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: number) {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(93,255,154,0.75)'; ctx.lineWidth = 1.5;
+  ctx.shadowColor = 'rgba(93,255,154,0.7)'; ctx.shadowBlur = 6;
+  const rings = [10, 25, 50, 100];
+  for (const r of rings) {
+    const rr = rad * r / 100;
+    ctx.beginPath(); ctx.arc(cx, cy, rr, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.beginPath(); ctx.moveTo(cx - rad, cy); ctx.lineTo(cx + rad, cy); ctx.moveTo(cx, cy - rad); ctx.lineTo(cx, cy + rad); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.font = '14px "Courier New", monospace'; ctx.fillStyle = 'rgba(160,255,200,0.9)'; ctx.textAlign = 'left';
+  for (const r of rings) ctx.fillText(r + '', cx + 3, cy - rad * r / 100 + 14);
+  // heading-up: rotate world offsets by heading
+  const ch = Math.cos(heading), sh = Math.sin(heading);
+  const plot = (x: number, z: number, col: string, sz: number, shape: number) => {
+    const dx = x - rx, dz = z - rz;
+    // rover forward = (-sin h, -cos h); right = (cos h, -sin h)
+    const fwd = -dx * sh - dz * ch, right = dx * ch - dz * sh;
+    const d = Math.hypot(dx, dz); if (d > 100) return;
+    const px = cx + right / 100 * rad, py = cy - fwd / 100 * rad;
+    ctx.fillStyle = col; ctx.strokeStyle = col;
+    if (shape === 0) { ctx.beginPath(); ctx.arc(px, py, sz, 0, Math.PI * 2); ctx.fill(); }
+    else { ctx.fillRect(px - sz, py - sz, sz * 2, sz * 2); }
+  };
+  for (let i = 0; i < rockList.length; i += 3) if (rockList[i + 2] >= 0.3) plot(rockList[i], rockList[i + 1], 'rgba(111,240,255,0.9)', 2.2, 0);
+  for (let i = 0; i < hazX.length; i++) plot(hazX[i], hazZ[i], 'rgba(255,90,90,0.55)', 1.6, 1);
+  // rover symbol
+  ctx.fillStyle = GREEN; ctx.beginPath(); ctx.moveTo(cx, cy - 8); ctx.lineTo(cx - 6, cy + 6); ctx.lineTo(cx + 6, cy + 6); ctx.closePath(); ctx.fill();
+  ctx.restore();
 }
 
 // ---------- HUD ----------
@@ -685,18 +945,17 @@ function drawHUD(fps: number) {
   const ctx = hudCtx, W = hudCanvas.width, H = hudCanvas.height;
   const s = slopeAt(rx, rz);
   const status = s > NOGO ? 'NO-GO' : s > CAUTION ? 'CAUTION' : 'GO';
-  const col = s > NOGO ? '#ff4a4a' : s > CAUTION ? '#ffc040' : '#3dff78';
+  const col = s > NOGO ? RED : s > CAUTION ? AMBER : GREEN;
   const hdg = ((THREE.MathUtils.radToDeg(-heading) % 360) + 360) % 360;
   const card = COMPASS[Math.round(hdg / 22.5) % 16];
   ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = 'rgba(4, 12, 28, 0.42)';
-  ctx.beginPath(); ctx.roundRect(4, 4, W - 8, H - 8, 22); ctx.fill();
-  ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(80, 220, 255, 0.9)';
-  ctx.shadowColor = 'rgba(60, 200, 255, 0.8)'; ctx.shadowBlur = 10;
-  ctx.stroke();
-  ctx.shadowBlur = 0;
+  if (hudMode === 2) { hudTex.needsUpdate = true; return; }
+  const G = 'rgba(93,255,154,0.95)';
+  ctx.shadowColor = 'rgba(60,255,140,0.75)'; ctx.shadowBlur = 7;
+  ctx.lineWidth = 1.5;
 
-  const tapeTop = 14, tapeH = 92, cx = W / 2, pxPerDeg = 5.2;
+  // heading tape across the top
+  const tapeTop = 8, tapeH = 64, cx = W / 2, pxPerDeg = 5.2;
   ctx.save();
   ctx.beginPath(); ctx.rect(20, tapeTop, W - 40, tapeH); ctx.clip();
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -707,55 +966,77 @@ function drawHUD(fps: number) {
     const x = cx + (raw - hdg) * pxPerDeg;
     if (x < 10 || x > W - 10) continue;
     const major = deg % 45 === 0, mid = deg % 15 === 0;
-    ctx.strokeStyle = 'rgba(140, 230, 255, 0.95)'; ctx.lineWidth = major ? 3 : 2;
-    ctx.beginPath(); ctx.moveTo(x, tapeTop + tapeH - 6); ctx.lineTo(x, tapeTop + tapeH - (major ? 30 : mid ? 22 : 14)); ctx.stroke();
-    if (major) { ctx.fillStyle = '#ffffff'; ctx.font = 'bold 34px system-ui, sans-serif'; ctx.fillText(COMPASS[(deg / 22.5) % 16], x, tapeTop + 26); }
-    else if (mid) { ctx.fillStyle = '#bfefff'; ctx.font = '22px system-ui, sans-serif'; ctx.fillText(String(deg), x, tapeTop + 28); }
+    ctx.strokeStyle = G; ctx.lineWidth = major ? 2 : 1.2;
+    ctx.beginPath(); ctx.moveTo(x, tapeTop + tapeH - 4); ctx.lineTo(x, tapeTop + tapeH - (major ? 24 : mid ? 17 : 10)); ctx.stroke();
+    if (major) { ctx.fillStyle = '#d8ffe8'; ctx.font = 'bold 28px "Courier New", monospace'; ctx.fillText(COMPASS[(deg / 22.5) % 16], x, tapeTop + 20); }
+    else if (mid) { ctx.fillStyle = 'rgba(170,255,205,0.9)'; ctx.font = '20px "Courier New", monospace'; ctx.fillText(String(deg).padStart(3, '0'), x, tapeTop + 22); }
   }
   ctx.restore();
-  ctx.strokeStyle = 'rgba(80, 220, 255, 0.6)'; ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(93,255,154,0.55)'; ctx.lineWidth = 1.2;
   ctx.beginPath(); ctx.moveTo(20, tapeTop + tapeH); ctx.lineTo(W - 20, tapeTop + tapeH); ctx.stroke();
-  ctx.fillStyle = '#ffe45c';
-  ctx.beginPath(); ctx.moveTo(cx, tapeTop + tapeH - 2); ctx.lineTo(cx - 14, tapeTop + tapeH + 18); ctx.lineTo(cx + 14, tapeTop + tapeH + 18); ctx.closePath(); ctx.fill();
-  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-  ctx.font = 'bold 34px system-ui, sans-serif'; ctx.fillStyle = '#ffe45c';
-  ctx.fillText(hdg.toFixed(0).padStart(3, '0') + '° ' + card, cx, tapeTop + tapeH + 20);
+  // heading caret + readout box
+  ctx.strokeStyle = G; ctx.lineWidth = 2;
+  ctx.strokeRect(cx - 52, tapeTop + tapeH + 4, 104, 34);
+  ctx.beginPath(); ctx.moveTo(cx, tapeTop + tapeH - 1); ctx.lineTo(cx - 9, tapeTop + tapeH - 13); ctx.lineTo(cx + 9, tapeTop + tapeH - 13); ctx.closePath(); ctx.stroke();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold 28px "Courier New", monospace'; ctx.fillStyle = '#eafff2';
+  ctx.fillText(hdg.toFixed(0).padStart(3, '0') + ' ' + card, cx, tapeTop + tapeH + 22);
 
-  let banner: string, bcol = '#ffffff';
+  // status line
+  let banner: string, bcol = GREEN;
   const spd = Math.abs(curSpeed);
-  if (blocked) { banner = 'HOLD — NO-GO SLOPE AHEAD'; bcol = '#ff4a4a'; }
+  if (blocked) { banner = 'HOLD — NO-GO SLOPE AHEAD'; bcol = RED; }
   else if (spd < 0.03 && Math.abs(turnState) > 0.2) banner = turnState > 0 ? 'TURNING LEFT' : 'TURNING RIGHT';
-  else if (spd < 0.03) { banner = 'STOPPED · READY'; bcol = '#bfefff'; }
-  else if (curSpeed < 0) banner = 'REVERSING · ' + spd.toFixed(1) + ' m/s · HDG ' + card;
-  else banner = 'DRIVING ' + card + ' (' + hdg.toFixed(0).padStart(3, '0') + '°) · ' + spd.toFixed(1) + ' m/s';
-  if (!blocked && spd >= 0.03 && Math.abs(turnState) > 0.2) banner += turnState > 0 ? ' · TURNING LEFT' : ' · TURNING RIGHT';
-  ctx.font = 'bold 44px system-ui, sans-serif'; ctx.fillStyle = bcol;
-  ctx.shadowColor = 'rgba(0,0,0,0.9)'; ctx.shadowBlur = 6;
-  ctx.fillText(banner, cx, 166);
+  else if (spd < 0.03) { banner = 'STOPPED · READY'; }
+  else if (curSpeed < 0) banner = 'REVERSING · ' + spd.toFixed(1) + ' m/s';
+  else banner = 'DRIVING ' + card + ' · ' + spd.toFixed(1) + ' m/s';
+  ctx.font = 'bold 30px "Courier New", monospace'; ctx.fillStyle = bcol;
+  ctx.fillText(banner, cx, 150);
+  ctx.font = 'bold 24px "Courier New", monospace';
+  ctx.fillStyle = col; ctx.fillText(status + ' ' + s.toFixed(1) + '°', cx - 250, 150);
+  ctx.fillStyle = '#ffe45c'; ctx.fillText('v5 · HUD ' + HUD_MODES[hudMode], cx + 270, 150);
 
-  ctx.textAlign = 'left';
-  const stats: [string, string, string][] = [
-    ['STATUS', status + (s > NOGO ? ' >15°' : s > CAUTION ? ' 12–15°' : ' ≤15°'), col],
-    ['SLOPE', s.toFixed(1) + '°', '#ffffff'],
-    ['PITCH / ROLL', THREE.MathUtils.radToDeg(chassisPitch).toFixed(1) + '° / ' + THREE.MathUtils.radToDeg(chassisRoll).toFixed(1) + '°', '#ffffff'],
-    ['ELEVATION', (heightAt(rx, rz) + E0).toFixed(1) + ' m', '#ffffff'],
-    ['FROM TOUCHDOWN', Math.hypot(rx - spawn.x, rz - spawn.z).toFixed(1) + ' m', '#ffffff'],
-    ['SPEED LIMIT', SPEEDS[speedIdx].toFixed(1) + ' m/s', '#ffffff'],
-  ];
-  stats.forEach(([k, v, c], i) => {
-    const colX = 40 + (i % 3) * 330, y = 240 + Math.floor(i / 3) * 100;
-    ctx.font = '24px system-ui, sans-serif'; ctx.fillStyle = '#8fe6ff'; ctx.fillText(k, colX, y);
-    ctx.font = 'bold 40px system-ui, sans-serif'; ctx.fillStyle = c; ctx.fillText(v, colX, y + 30);
-  });
-  ctx.font = '22px system-ui, sans-serif'; ctx.fillStyle = '#bfefff';
-  ctx.font = '20px system-ui, sans-serif'; ctx.fillText('L-stick drive · R-stick look · Trigger/A overlay · B/Y speed · Grip view', 40, H - 42);
-  ctx.textAlign = 'right'; ctx.font = 'bold 26px system-ui, sans-serif'; ctx.fillStyle = '#ffe45c';
-  ctx.fillText(ctrlInfo + '  T:' + rawT.toFixed(1) + ' S:' + rawS.toFixed(1), W - 40, H - 44); ctx.textAlign = 'left';
-  ctx.font = 'bold 30px system-ui, sans-serif'; ctx.fillStyle = '#ffe45c';
-  ctx.fillText('v4 · ' + (overlayOn ? 'OVERLAY ON' : 'OVERLAY OFF'), W - 250, 118);
+  // boresight
+  ctx.strokeStyle = G; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(cx - 26, 196); ctx.lineTo(cx - 8, 196); ctx.moveTo(cx + 8, 196); ctx.lineTo(cx + 26, 196);
+  ctx.moveTo(cx, 188); ctx.lineTo(cx, 204); ctx.stroke();
+
+  if (hudMode === 0) {
+    drawRadar(ctx, 170, 335, 140);
+    // distance readouts (right side)
+    nearestRock(true, 120);
+    nearestHaz(200);
+    const lines: [string, string][] = [];
+    if (qRock.i >= 0) lines.push(['ROCK AHEAD', rockList[qRock.i * 3 + 2].toFixed(1) + 'm · ' + qRock.d.toFixed(0) + 'm · BRG ' + bearingTo(rockList[qRock.i * 3], rockList[qRock.i * 3 + 1]).toFixed(0).padStart(3, '0') + '°']);
+    else lines.push(['ROCK AHEAD', '—']);
+    if (qHaz.i >= 0) {
+      const i = qHaz.i;
+      lines.push([hazRim[i] ? 'CRATER RIM' : 'NO-GO SLOPE', hazS[i].toFixed(0) + '° · ' + qHaz.d.toFixed(0) + 'm · BRG ' + bearingTo(hazX[i], hazZ[i]).toFixed(0).padStart(3, '0') + '°']);
+    } else lines.push(['NO-GO SLOPE', '>200 m']);
+    lines.push(['PATCH EDGE', boundaryDist().toFixed(0) + ' m']);
+    lines.push(['PITCH / ROLL', THREE.MathUtils.radToDeg(chassisPitch).toFixed(1) + '° / ' + THREE.MathUtils.radToDeg(chassisRoll).toFixed(1) + '°']);
+    lines.push(['ELEVATION', (heightAt(rx, rz) + E0).toFixed(1) + ' m']);
+    lines.push(['FROM TOUCHDOWN', Math.hypot(rx - spawn.x, rz - spawn.z).toFixed(1) + ' m']);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    lines.forEach(([k, v], i) => {
+      const y = 200 + i * 44;
+      ctx.font = '20px "Courier New", monospace'; ctx.fillStyle = 'rgba(150,255,195,0.85)'; ctx.fillText(k, 660, y);
+      ctx.font = 'bold 25px "Courier New", monospace';
+      ctx.fillStyle = k === 'CRATER RIM' || k === 'NO-GO SLOPE' ? (qHaz.i >= 0 && qHaz.d < 30 ? RED : AMBER) : '#eafff2';
+      ctx.fillText(v, 660, y + 22);
+    });
+    ctx.strokeStyle = 'rgba(93,255,154,0.5)'; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(646, 190); ctx.lineTo(646, 470); ctx.stroke();
+  } else {
+    ctx.textAlign = 'center'; ctx.font = 'bold 24px "Courier New", monospace'; ctx.fillStyle = col;
+    ctx.fillText('SLOPE ' + s.toFixed(1) + '°   P/R ' + THREE.MathUtils.radToDeg(chassisPitch).toFixed(1) + '° / ' + THREE.MathUtils.radToDeg(chassisRoll).toFixed(1) + '°   EDGE ' + boundaryDist().toFixed(0) + ' m', cx, 230);
+  }
   ctx.shadowBlur = 0;
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  ctx.textAlign = 'left';
   void fps;
   hudTex.needsUpdate = true;
+  updateLabels();
 }
 
 // ---------- loop ----------
@@ -833,5 +1114,5 @@ window.addEventListener('resize', () => {
 
 document.getElementById('loading')!.style.display = 'none';
 (window as unknown as { __mmvr: unknown }).__mmvr = {
-  state: () => ({ rx, rz, heading, curSpeed, blocked, slope: slopeAt(rx, rz), overlayOn, viewIdx, speedIdx, fps: fpsAvg }),
+  state: () => ({ rx, rz, heading, curSpeed, blocked, slope: slopeAt(rx, rz), overlayOn, viewIdx, speedIdx, fps: fpsAvg, hudMode, glbRoverLoaded, calls: renderer.info.render.calls, tris: renderer.info.render.triangles }),
 };
