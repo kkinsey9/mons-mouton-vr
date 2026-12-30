@@ -1570,6 +1570,10 @@ function drawHUD(fps: number) {
     banner = 'WARN · SLIP ' + tel.maxSlipPct.toFixed(0) + '% · SINK ' + tel.maxSinkageMm.toFixed(0) + 'mm';
     bcol = tel.maxSlipPct >= 30 || tel.maxSinkageMm >= 40 ? RED : AMBER;
   }
+  else if (tel && tel.massCg.overRated) {
+    banner = 'OVER RATED (' + tel.massCg.payloadMassKg.toFixed(0) + ' > 329 kg PROV) · ' + SWERVE_MODE_LABELS[tel.swerveMode];
+    bcol = AMBER;
+  }
   else if (blocked) { banner = 'HOLD — NO-GO SLOPE'; bcol = RED; }
   else if (spd < 0.03) banner = (tel ? SWERVE_MODE_LABELS[tel.swerveMode] : 'ENG SIM') + ' · READY';
   else banner = (tel ? SWERVE_MODE_LABELS[tel.swerveMode] : 'DRIVE') + ' · ' + spd.toFixed(2) + ' m/s';
@@ -1585,7 +1589,7 @@ function drawHUD(fps: number) {
     const L: [string, string, string][] = [];
     if (tel) {
       const mc = tel.massCg;
-      L.push(['MASS · CG Z', mc.totalMassKg.toFixed(0) + ' kg · ' + mc.cg.z.toFixed(2) + ' m', '#eafff2']);
+      L.push(['MASS (v31 PROV) · CG Z', mc.totalMassKg.toFixed(1) + ' kg · ' + (mc.cgTipEnvelopeZ * 1000).toFixed(0) + 'mm' + (mc.overRated ? ' [>329]' : ''), mc.overRated ? AMBER : '#eafff2']);
       L.push(['TIP N/T · L/R', mc.tip.noseDeg.toFixed(1) + '°/' + mc.tip.tailDeg.toFixed(1) + '° · ' + mc.tip.leftDeg.toFixed(1) + '°', mc.tipWarning ? RED : GREEN]);
       L.push(['TIP MARGIN · MAX CLIMB', '+' + mc.slopeMarginDeg.toFixed(1) + '° · ' + tel.slopeCap.maxClimbableSlopeDeg.toFixed(1) + '°', mc.tipWarning ? RED : (s > tel.slopeCap.maxClimbableSlopeDeg ? AMBER : '#eafff2')]);
       L.push(['ROCKER L/R · BOGIE L/R', tel.rockerLDeg.toFixed(1) + '/' + tel.rockerRDeg.toFixed(1) + '° · ' + tel.bogieLDeg.toFixed(1) + '/' + tel.bogieRDeg.toFixed(1) + '°', CYAN]);
@@ -1852,12 +1856,17 @@ latestTel = sim.getTelemetry();
   const applyPayloadUI = () => {
     const m = Number(slMass.value);
     const d = Number(slDepth.value) / 100;
-    valMass.textContent = m.toFixed(0) + ' kg';
-    valDepth.textContent = Math.round(d * 100) + '%';
     sim.setPayload(m, d);
+    const zpMm = Math.round((GEOM.payloadBay.maxCgZ - d * (GEOM.payloadBay.maxCgZ - GEOM.payloadBay.minCgZ)) * 1000);
+    valMass.textContent = m.toFixed(0) + ' kg' + (m > 329 ? ' [>RATED]' : '');
+    valDepth.textContent = Math.round(d * 100) + '% (' + zpMm + 'mm)';
   };
   slMass.oninput = applyPayloadUI;
   slDepth.oninput = applyPayloadUI;
+  const setQuickPay = (kg: number) => { slMass.value = String(kg); applyPayloadUI(); };
+  document.getElementById('bPay0')!.onclick = () => setQuickPay(0);
+  document.getElementById('bPay329')!.onclick = () => setQuickPay(329);
+  document.getElementById('bPay500')!.onclick = () => setQuickPay(500);
 
   document.querySelectorAll('#engPanel button[data-swerve]').forEach((el) => {
     (el as HTMLButtonElement).onclick = () => setSwerveMode((el as HTMLElement).dataset.swerve as SwerveMode);
@@ -1895,10 +1904,11 @@ function updateEngPanelStats(tel: RoverSimTelemetry) {
   const mc = tel.massCg;
   const warnCls = (tel.anySlipWarning || tel.anySinkageWarning || mc.tipWarning) ? ' class="warn"' : '';
   el.innerHTML =
-    `Curb: ${mc.curbMassKg.toFixed(1)} kg · Total: <b>${mc.totalMassKg.toFixed(1)} kg</b><br/>` +
-    `CG: X=${mc.cg.x.toFixed(3)} m, Z=<b>${mc.cg.z.toFixed(3)} m</b><br/>` +
-    `Tip (N/T/L/R): ${mc.tip.noseDeg.toFixed(1)}°/${mc.tip.tailDeg.toFixed(1)}°/${mc.tip.leftDeg.toFixed(1)}°/${mc.tip.rightDeg.toFixed(1)}°<br/>` +
-    `Empty min: ${mc.emptyTip.minDeg.toFixed(1)}° · 500kg min: ${mc.loadedTip.minDeg.toFixed(1)}°<br/>` +
+    `Curb: ${mc.curbMassKg.toFixed(3)} kg [v31 PROV] · Gross: <b>${mc.totalMassKg.toFixed(1)} kg</b><br/>` +
+    (mc.overRated ? `<span class="warn">OVER RATED (&gt;329 kg PROV, wheel-load limit)</span><br/>` : `Rated: 329 kg [PROVISIONAL]<br/>`) +
+    `CG: X=${(mc.cg.x * 1000).toFixed(1)}mm · Z=${(mc.cg.z * 1000).toFixed(0)}mm (tip-env <b>${(mc.cgTipEnvelopeZ * 1000).toFixed(1)}mm</b>)<br/>` +
+    `Tip N/T: <b>${mc.tip.noseDeg.toFixed(1)}°/${mc.tip.tailDeg.toFixed(1)}°</b> · Side v31/wide: ${mc.tip.leftDeg.toFixed(1)}°/${mc.tip.sideWideDeg.toFixed(1)}°<br/>` +
+    `Empty N/T: ${mc.emptyTip.noseDeg.toFixed(1)}°/${mc.emptyTip.tailDeg.toFixed(1)}° · 500kg: ${mc.loaded500Tip.noseDeg.toFixed(1)}°/${mc.loaded500Tip.tailDeg.toFixed(1)}°<br/>` +
     `Slope: ${tel.localSlopeDeg.toFixed(1)}° · Margin: <b${mc.tipWarning ? ' class="warn"' : ''}>+${mc.slopeMarginDeg.toFixed(1)}°</b> · MaxClimb: <b>${tel.slopeCap.maxClimbableSlopeDeg.toFixed(1)}°</b><br/>` +
     `<span${warnCls}>Peak Slip: ${tel.maxSlipPct.toFixed(0)}% · Peak Sink: ${tel.maxSinkageMm.toFixed(1)} mm</span><br/>` +
     `Rocker L/R: ${tel.rockerLDeg.toFixed(1)}°/${tel.rockerRDeg.toFixed(1)}° · Bogie: ${tel.bogieLDeg.toFixed(1)}°/${tel.bogieRDeg.toFixed(1)}°`;

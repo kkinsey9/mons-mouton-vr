@@ -54,9 +54,14 @@
       <button id="bReset">Reset [R]</button>
     </div>
     <div id="engPanel">
-      <h3><span>v8 ENGINEERING SIM</span><span style="color:#5dff9a">1/6 g</span></h3>
-      <div class="row"><span>Payload: <b id="valMass">0 kg</b></span><input id="slMass" type="range" min="0" max="500" step="10" value="0" /></div>
-      <div class="row"><span>Hole Depth: <b id="valDepth">85%</b></span><input id="slDepth" type="range" min="0" max="100" step="5" value="85" /></div>
+      <h3><span>v8 ENG SIM · v31 PROVISIONAL</span><span style="color:#5dff9a">1/6 g</span></h3>
+      <div class="row"><span>Payload: <b id="valMass">0 kg</b></span><input id="slMass" type="range" min="0" max="500" step="1" value="0" /></div>
+      <div class="btnRow" style="margin-bottom:4px">
+        <button id="bPay0">0 kg</button>
+        <button id="bPay329">329 kg (Rated*)</button>
+        <button id="bPay500">500 kg (Test&gt;Rated)</button>
+      </div>
+      <div class="row"><span>Hole Depth: <b id="valDepth">91% (450mm)</b></span><input id="slDepth" type="range" min="0" max="100" step="1" value="91" /></div>
       <div class="sec">
         <div>SWERVE MODE [M / Quest R-B]:</div>
         <div class="btnRow">

@@ -9,6 +9,7 @@ import {
   GEOM,
   LUNAR_GRAVITY,
   LUNAR_REGOLITH,
+  MASS_BUDGET,
   MitigationConfig,
   WHEEL_STATIONS,
 } from './config';
@@ -87,7 +88,7 @@ export class RockerBogieSim {
 
   public swerveMode: SwerveMode = 'FREE';
   public payloadMassKg = 0;
-  public payloadDepthFrac = 0.85;
+  public payloadDepthFrac = 0.9115; // Zp = 450 mm (SUS §6.3 low-well check case)
   public mitigation: MitigationConfig = { ...DEFAULT_MITIGATION };
 
   private readonly wheelLocalOffsets: CANNON.Vec3[] = [];
@@ -104,8 +105,8 @@ export class RockerBogieSim {
   private cachedMassCg: MassCgState;
 
   // Component rigid-body masses (kg); chassis carries remainder so sum == totalMassKg
-  private readonly mRocker = 28.0;
-  private readonly mBogie = 42.0;
+  private readonly mRocker = MASS_BUDGET.rockerSideMassKg;
+  private readonly mBogie = MASS_BUDGET.bogieSideMassKg;
 
   constructor(private readonly terrain: TerrainQuery, startX = 0, startZ = 0, startYaw = 0) {
     this.world = new CANNON.World({

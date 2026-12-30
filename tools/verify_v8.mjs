@@ -69,7 +69,7 @@ console.log('Slope spot found:', slopeSpot);
 // 1. Chase view on slope + rock showing real passive rocker-bogie articulation
 await page.evaluate(({ x, z }) => {
   const m = window.__mmvr;
-  m.setPayload(500, 0.85);
+  m.setPayload(500, 0.9115);
   m.setSwerveMode('FREE');
   m.setPose(x, z, 0);
   m.setView(2);
@@ -94,7 +94,7 @@ await page.screenshot({ path: 'preview_v8_slope_artic.png' });
 await page.evaluate(() => {
   const m = window.__mmvr;
   m.setPose(0, 0, 0);
-  m.setPayload(250, 0.85);
+  m.setPayload(250, 0.9115);
   m.setMitigation({ wheelWidthM: 0.2159, grouserHeightM: 0.012, grouserCount: 24 });
   m.setHudMode(2); // hide HUD for crystal-clear wheel close-up
   document.getElementById('engPanel').style.display = 'none';
@@ -110,7 +110,7 @@ await page.evaluate(({ x, z }) => {
   document.getElementById('engPanel').style.display = 'block';
   m.setHudMode(0);
   m.setView(2);
-  m.setPayload(500, 0.85);
+  m.setPayload(500, 0.9115);
   m.setSwerveMode('FREE');
   m.setPose(x, z, 0);
   m.setLook(0, -0.14);
@@ -133,7 +133,7 @@ await page.screenshot({ path: 'preview_v8_hud_cg_tip.png' });
 await page.evaluate(() => {
   const m = window.__mmvr;
   m.setPose(0, 0, 0);
-  m.setPayload(500, 0.85);
+  m.setPayload(500, 0.9115);
   m.setMitigation({ wheelWidthM: 0.35, grouserHeightM: 0.028, grouserCount: 32, tractionControl: true, wheelWalking: false });
   m.setSwerveMode('CRAB');
   m.setHudMode(0);
