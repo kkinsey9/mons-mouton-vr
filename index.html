@@ -1,45 +1,105 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8" />
-<link rel="icon" href="data:," />
-<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
-<title>4th Rock — Mons Mouton Rover Cockpit (VR) v7</title>
-<style>
-  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#e8eefc}
-  canvas{display:block;touch-action:none}
-  #ui{position:fixed;left:10px;top:10px;display:flex;flex-wrap:wrap;gap:6px;z-index:5;max-width:70vw}
-  #ui button{background:rgba(10,16,32,.78);color:#dfe8ff;border:1px solid #3b5bd6;border-radius:8px;padding:8px 10px;font-size:14px;cursor:pointer}
-  #ui button.on{background:#1f4fd1;color:#fff}
-  #title{position:fixed;right:10px;bottom:8px;text-align:right;font-size:13px;color:#b9c6ea;z-index:4;text-shadow:0 1px 2px #000;pointer-events:none}
-  #title b{color:#fff;font-size:15px}
-  #help{position:fixed;left:10px;bottom:10px;font-size:12px;color:#c9d3f0;background:rgba(0,0,0,.55);padding:6px 9px;border-radius:8px;z-index:4;pointer-events:none;line-height:1.45}
-  #loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font-size:18px;z-index:6;background:#000}
-  .vrbtn{font-weight:700 !important;letter-spacing:.5px}
-</style>
-  <script type="module" crossorigin src="/mons-mouton-vr/assets/index-CvFEcQjL.js"></script>
-</head>
-<body>
-<div id="loading">Loading NASA LROC Mons Mouton terrain…</div>
-<div id="ui">
-  <button id="bOverlay">GO / NO-GO: OFF</button>
-  <button id="bSpeed">Speed: 1.5 m/s</button>
-  <button id="bView">View: Cockpit</button>
-  <button id="bReset">Reset</button>
-</div>
-<div id="title"><b>4th Rock LowArms — Mons Mouton</b><br/>NASA LROC NAC 3 m/px terrain · pure terrain · <b style="color:#ffe45c">v7</b></div>
-<div id="help">Desktop: WASD / arrows drive · drag to look · O overlay · V speed · C view · H HUD mode · R reset<br/>Quest 2: ENTER VR · left stick drive/steer · right stick look · trigger/A overlay · B/X speed · Y grip view · thumbstick click HUD mode (full/minimal/off) · left X hazard-avoid · desktop F avoid</div>
-<script>
-  // v6: offline-ready service worker (HTTPS / localhost only)
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-    window.addEventListener('load', () => {
-      const base = location.href.split('?')[0].replace(/[^/]*$/, '');
-      navigator.serviceWorker.register(base + 'sw.js', { updateViaCache: 'none' })
-        .then((r) => { window.__swRegistered = true; r.update(); })
-        .catch((e) => console.warn('SW registration failed', e));
-    });
-  }
-</script>
-</body>
-
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <link rel="icon" href="data:," />
+    <title>4th Rock — Mons Mouton Rover Engineering Simulation (VR) v8</title>
+    <style>
+      html, body { margin: 0; padding: 0; overflow: hidden; background: #000; color: #e8eef6; font-family: system-ui, -apple-system, sans-serif; }
+      #ui {
+        position: fixed; top: 12px; left: 12px; z-index: 10; display: flex; flex-wrap: wrap; gap: 6px;
+        max-width: min(94vw, 680px); pointer-events: auto;
+      }
+      #ui button, #engPanel button, #engPanel select {
+        background: rgba(14, 18, 28, 0.84); color: #e8eef6; border: 1px solid rgba(160, 195, 255, 0.35);
+        border-radius: 7px; padding: 6px 10px; font-size: 12px; cursor: pointer; backdrop-filter: blur(6px);
+      }
+      #ui button:hover, #engPanel button:hover { background: rgba(34, 46, 70, 0.92); }
+      #ui button.on, #engPanel button.on { border-color: #5dff9a; color: #5dff9a; }
+      #hint {
+        position: fixed; bottom: 10px; left: 12px; z-index: 10; font-size: 11px; color: #b8c6dc;
+        background: rgba(10, 14, 22, 0.72); padding: 6px 10px; border-radius: 7px; pointer-events: none;
+        max-width: 58vw;
+      }
+      #engPanel {
+        position: fixed; right: 12px; bottom: 12px; z-index: 15; width: 318px; max-height: 82vh; overflow-y: auto;
+        background: rgba(10, 14, 22, 0.88); border: 1px solid rgba(110, 215, 255, 0.4); border-radius: 10px;
+        padding: 10px 12px; font-size: 12px; color: #dce8f8; backdrop-filter: blur(8px);
+        font-family: "Courier New", monospace;
+      }
+      #engPanel h3 { margin: 0 0 6px 0; font-size: 13px; color: #ffe45c; letter-spacing: 0.5px; display: flex; justify-content: space-between; }
+      #engPanel .sec { border-top: 1px solid rgba(130, 170, 220, 0.22); margin-top: 7px; padding-top: 6px; }
+      #engPanel .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 4px 0; }
+      #engPanel input[type="range"] { width: 150px; accent-color: #5dff9a; }
+      #engPanel .btnRow { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+      #engPanel .btnRow button { padding: 4px 7px; font-size: 11px; flex: 1 1 auto; }
+      #engPanel .stat { font-size: 11px; line-height: 1.4; color: #bfe8cf; }
+      #engPanel .warn { color: #ff6b6b; font-weight: bold; }
+      #loading {
+        position: fixed; inset: 0; display: grid; place-items: center; background: #04060a; z-index: 20;
+        font-size: 16px; letter-spacing: 0.4px;
+      }
+      .vrbtn { z-index: 15 !important; }
+    </style>
+    <script type="module" crossorigin src="/mons-mouton-vr/assets/index-Bl-4Ay7y.js"></script>
+  </head>
+  <body>
+    <div id="loading">Loading NASA LROC NAC Mons Mouton terrain &amp; v8 Engineering Simulation…</div>
+    <div id="ui">
+      <button id="bOverlay" class="on">Slope GO/NO-GO [O]</button>
+      <button id="bSpeed">Speed: 1.5 m/s [V]</button>
+      <button id="bView">View: Chase [C]</button>
+      <button id="bSwerve" class="on">Swerve: FREE [M]</button>
+      <button id="bPanel" class="on">Eng Panel [P]</button>
+      <button id="bReset">Reset [R]</button>
+    </div>
+    <div id="engPanel">
+      <h3><span>v8 ENGINEERING SIM</span><span style="color:#5dff9a">1/6 g</span></h3>
+      <div class="row"><span>Payload: <b id="valMass">0 kg</b></span><input id="slMass" type="range" min="0" max="500" step="10" value="0" /></div>
+      <div class="row"><span>Hole Depth: <b id="valDepth">85%</b></span><input id="slDepth" type="range" min="0" max="100" step="5" value="85" /></div>
+      <div class="sec">
+        <div>SWERVE MODE [M / Quest R-B]:</div>
+        <div class="btnRow">
+          <button data-swerve="FREE" class="on">FREE</button>
+          <button data-swerve="CRAB">CRAB</button>
+          <button data-swerve="SPIN">SPIN</button>
+          <button data-swerve="ACKERMANN">ACKER</button>
+        </div>
+      </div>
+      <div class="sec">
+        <div>TERRAMECHANICS MITIGATIONS:</div>
+        <div class="row"><span>Wheel Width</span>
+          <select id="selWidth">
+            <option value="0.2159">216 mm (8.5" base)</option>
+            <option value="0.3">300 mm (11.8" wide)</option>
+            <option value="0.35">350 mm (13.8" x-wide)</option>
+          </select>
+        </div>
+        <div class="row"><span>Grouser Height</span>
+          <select id="selGrouserH">
+            <option value="0.012">12 mm (base)</option>
+            <option value="0.022">22 mm (tall)</option>
+            <option value="0.028">28 mm (deep)</option>
+          </select>
+        </div>
+        <div class="row"><span>Grouser Count</span>
+          <select id="selGrouserN">
+            <option value="18">18 cleats</option>
+            <option value="24" selected>24 cleats (base)</option>
+            <option value="32">32 cleats</option>
+          </select>
+        </div>
+        <div class="btnRow" style="margin-top:6px">
+          <button id="bTC">Traction Ctrl: OFF</button>
+          <button id="bWalk">Wheel-Walk: OFF</button>
+        </div>
+      </div>
+      <div class="sec stat" id="engStats">Initializing physics…</div>
+    </div>
+    <div id="hint">
+      Desktop: W/S fwd/back · A/D strafe/steer · Q/E yaw · Drag look · M swerve · F avoid · H HUD · C view · P panel<br />
+      Quest 2 VR: Left stick translate · Right stick X rotate · R-B swerve · L-X avoid · R-A overlay · Squeeze view
+    </div>
+  </body>
 </html>
