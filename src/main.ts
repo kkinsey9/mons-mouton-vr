@@ -1,3 +1,4 @@
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import * as THREE from 'three';
 import { VRButton } from 'three/examples/jsm/webxr/VRButton.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -304,6 +305,7 @@ function makeRockTexture() {
   return t;
 }
 const rockList: number[] = []; // v5 HUD: x, z, size(m) of real rock instances
+const rockMeshes: THREE.InstancedMesh[] = [];
 {
   let seed = 777;
   const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
@@ -333,6 +335,7 @@ const rockList: number[] = []; // v5 HUD: x, z, size(m) of real rock instances
     }
     mesh.count = n;
     scene.add(mesh);
+    rockMeshes.push(mesh);
   });
 }
 
@@ -787,6 +790,289 @@ let hudMode = 0;
 const HUD_MODES = ['FULL', 'MINIMAL', 'OFF'];
 function cycleHudMode() { hudMode = (hudMode + 1) % 3; hudPanel.visible = hudMode !== 2; for (const sp of labelPool) sp.visible = false; }
 
+
+// ---------- v7: Moon base (procedural, real published proportions where available) ----------
+interface BaseItem { name: string; short: string; x: number; z: number; r: number; h: number; color: string; note?: string }
+const baseItems: BaseItem[] = [];
+const baseTrackers: THREE.Object3D[] = [];
+const BASE = {
+  // pad at the SW corner of the patch: farthest GO site from the habitat the 300 m patch allows (~233 m)
+  pad: { x: -124, z: 70 },
+  hab: { x: 62, z: -70 },
+  cast: { x: 42, z: -58 },
+  ltv: { x: 78, z: -58 },
+  cruiser: { x: 46, z: -86 },
+  node: { x: 80, z: -86 },
+  reactor: { x: 134, z: -130 },
+};
+{
+  const white = new THREE.MeshStandardMaterial({ color: 0xe9edf1, roughness: 0.45, metalness: 0.25 });
+  const silver = new THREE.MeshStandardMaterial({ color: 0xb9c0c7, roughness: 0.35, metalness: 0.6 });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x1c1f24, roughness: 0.6, metalness: 0.3 });
+  const grey = new THREE.MeshStandardMaterial({ color: 0x8e8b84, roughness: 0.95, metalness: 0.0 });
+  const padMat = new THREE.MeshStandardMaterial({ color: 0x9a968d, roughness: 0.95, metalness: 0.0 });
+  const solarMat = new THREE.MeshStandardMaterial({ color: 0x14264f, roughness: 0.35, metalness: 0.4 });
+  const gold = new THREE.MeshStandardMaterial({ color: 0xc9a24a, roughness: 0.4, metalness: 0.7 });
+  const radMat = new THREE.MeshStandardMaterial({ color: 0xd8dde2, roughness: 0.5, metalness: 0.3, side: THREE.DoubleSide });
+  const cableMat = new THREE.MeshStandardMaterial({ color: 0x2b2b2b, roughness: 0.8, metalness: 0.1 });
+  const wheelMat = new THREE.MeshStandardMaterial({ color: 0x3a3a3a, roughness: 0.9, metalness: 0.2 });
+
+  const box = (w: number, h: number, d: number, m: THREE.Material, x: number, y: number, z: number, parent: THREE.Object3D) => {
+    const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); o.position.set(x, y, z); o.userData.base = true; parent.add(o); return o;
+  };
+  const cyl = (rt: number, rb: number, h: number, m: THREE.Material, x: number, y: number, z: number, parent: THREE.Object3D, seg = 24) => {
+    const o = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), m); o.position.set(x, y, z); o.userData.base = true; parent.add(o); return o;
+  };
+  const group = (x: number, z: number, y?: number) => {
+    const g = new THREE.Group(); g.position.set(x, y ?? heightAt(x, z), z); scene.add(g); return g;
+  };
+  // ground height range under a disc
+  const rangeUnder = (x: number, z: number, r: number) => {
+    let lo = Infinity, hi = -Infinity;
+    for (let a = 0; a < 24; a++) for (const rr of [0, r * 0.5, r]) {
+      const h = heightAt(x + Math.cos(a / 24 * Math.PI * 2) * rr, z + Math.sin(a / 24 * Math.PI * 2) * rr);
+      lo = Math.min(lo, h); hi = Math.max(hi, h);
+    }
+    return { lo, hi };
+  };
+
+  // --- landing pad: 50 m diameter, level, no berm ---
+  const PAD_R = 25;
+  const pr = rangeUnder(BASE.pad.x, BASE.pad.z, PAD_R);
+  const padTop = pr.hi + 0.12;
+  const padG = new THREE.Group(); padG.position.set(BASE.pad.x, 0, BASE.pad.z); scene.add(padG);
+  const padDepth = padTop - pr.lo + 0.3;
+  cyl(PAD_R, PAD_R, padDepth, padMat, 0, padTop - padDepth / 2, 0, padG, 64);
+  // markings: outer ring, inner ring, centre cross, drawn as thin flat rings/strips
+  const markMat = new THREE.MeshStandardMaterial({ color: 0xf2f2ee, roughness: 0.8 });
+  const ring = (r0: number, r1: number) => { const m = new THREE.Mesh(new THREE.RingGeometry(r0, r1, 64), markMat); m.rotation.x = -Math.PI / 2; m.position.y = padTop + 0.02; m.userData.base = true; padG.add(m); };
+  ring(22.5, 23.2); ring(8.5, 9.0);
+  box(12, 0.02, 1.0, markMat, 0, padTop + 0.02, 0, padG);
+  box(1.0, 0.02, 12, markMat, 0, padTop + 0.02, 0, padG);
+
+  // --- Starship HLS: ~50 m tall, 9 m diameter, on legs ---
+  const ship = new THREE.Group(); ship.position.set(0, padTop, 0); padG.add(ship);
+  const R = 4.5;
+  const legH = 2.2; // hull base above pad on legs (estimated)
+  // legs: 6
+  for (let i = 0; i < 6; i++) {
+    const a = i / 6 * Math.PI * 2 + Math.PI / 6;
+    const leg = cyl(0.22, 0.3, 4.2, silver, 0, 0, 0, ship, 8);
+    const top = new THREE.Vector3(Math.cos(a) * R * 0.85, legH + 1.6, Math.sin(a) * R * 0.85);
+    const foot = new THREE.Vector3(Math.cos(a) * (R + 2.6), 0.1, Math.sin(a) * (R + 2.6));
+    leg.position.copy(top).add(foot).multiplyScalar(0.5);
+    leg.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), top.clone().sub(foot).normalize());
+    leg.scale.y = top.distanceTo(foot) / 4.2;
+    cyl(1.1, 1.2, 0.25, dark, foot.x, 0.12, foot.z, ship, 12);
+  }
+  // hull: base skirt to nose. Total height 50 m from pad.
+  const noseBase = 40.5;
+  cyl(R, R, noseBase - legH, white, 0, legH + (noseBase - legH) / 2, 0, ship, 40);
+  // silver lower band
+  cyl(R + 0.03, R + 0.03, 3.0, silver, 0, legH + 1.5, 0, ship, 40);
+  // dark band (solar / thermal band) mid-upper hull
+  cyl(R + 0.04, R + 0.04, 6.0, dark, 0, 24, 0, ship, 40);
+  // nose ogive
+  const prof: THREE.Vector2[] = [];
+  for (let k = 0; k <= 12; k++) {
+    const t = k / 12; const y = noseBase + t * (50 - noseBase);
+    const rr = R * Math.sqrt(Math.max(0, 1 - t * t)) ;
+    prof.push(new THREE.Vector2(Math.max(rr, 0.05), y));
+  }
+  { const nose = new THREE.Mesh(new THREE.LatheGeometry(prof, 40), white); nose.userData.base = true; ship.add(nose); }
+  // landing thrusters ~3/4 up the hull: ring of pods around 37 m
+  for (let i = 0; i < 12; i++) {
+    const a = i / 12 * Math.PI * 2;
+    const pod = cyl(0.45, 0.7, 1.2, dark, Math.cos(a) * (R + 0.35), 37.5, Math.sin(a) * (R + 0.35), ship, 10);
+    pod.rotation.z = Math.cos(a) * 0.35; pod.rotation.x = -Math.sin(a) * 0.35;
+  }
+  // crew airlock hatch high on hull + elevator rail down the side, elevator cab
+  box(1.8, 2.4, 0.3, dark, 0, 33, R + 0.1, ship);
+  box(0.25, 31, 0.25, silver, -1.3, legH + 15.5, R + 0.35, ship);
+  box(0.25, 31, 0.25, silver, 1.3, legH + 15.5, R + 0.35, ship);
+  box(3.2, 3.0, 1.6, silver, 0, 6.0, R + 1.0, ship); // elevator cab partway down
+  box(3.4, 0.15, 1.8, dark, 0, 4.45, R + 1.0, ship);
+  baseItems.push({ name: 'STARSHIP HLS', short: 'HLS', x: BASE.pad.x, z: BASE.pad.z, r: 8.5, h: 50, color: '#eafff2' });
+
+  // --- MPH HAB (ASI): cylinder 3 m dia x ~7 m, horizontal, on legs, airlock ---
+  const hab = group(BASE.hab.x, BASE.hab.z);
+  {
+    const body = cyl(1.5, 1.5, 7.0, white, 0, 2.6, 0, hab, 28); body.rotation.z = Math.PI / 2;
+    for (const sx of [-1, 1]) { const cap = new THREE.Mesh(new THREE.SphereGeometry(1.5, 20, 10), white); cap.userData.base = true; cap.scale.x = 0.45; cap.position.set(sx * 3.5, 2.6, 0); hab.add(cap); }
+    const al = cyl(1.1, 1.1, 2.0, silver, 4.9, 2.4, 0, hab, 18); al.rotation.z = Math.PI / 2;
+    box(0.9, 1.8, 0.12, dark, 4.9, 2.2, 1.12, hab);
+    for (const sx of [-2.4, 2.4]) for (const sz of [-1, 1]) {
+      const leg = cyl(0.12, 0.16, 1.6, silver, sx, 0.8, sz * 1.2, hab, 8);
+      leg.rotation.x = -sz * 0.35;
+      box(0.6, 0.12, 0.6, dark, sx, 0.06, sz * 1.6, hab);
+    }
+    box(7.2, 0.08, 1.2, solarMat, 0, 4.16, 0, hab); // top radiator/solar strip
+  }
+  baseItems.push({ name: 'MPH HAB (ASI)', short: 'HAB', x: BASE.hab.x, z: BASE.hab.z, r: 5.6, h: 4.3, color: '#eafff2' });
+
+  // --- miniCAST: solar + comms mast, rover charging spot. Height ESTIMATED (not published) ---
+  const cast = group(BASE.cast.x, BASE.cast.z);
+  {
+    cyl(0.35, 0.6, 0.5, grey, 0, 0.25, 0, cast, 12);
+    cyl(0.18, 0.24, 16, silver, 0, 8.2, 0, cast, 10);
+    const yaw = new THREE.Group(); yaw.position.y = 12.5; cast.add(yaw); baseTrackers.push(yaw);
+    { const w = box(4.0, 6.0, 0.08, solarMat, 0, 0, 0, yaw); w.userData.noMerge = true; }
+    { const a = box(4.2, 0.12, 0.14, silver, 0, 3.05, 0, yaw); a.userData.noMerge = true; const b = box(4.2, 0.12, 0.14, silver, 0, -3.05, 0, yaw); b.userData.noMerge = true; }
+    const dish = new THREE.Mesh(new THREE.SphereGeometry(0.9, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2.4), white);
+    dish.position.set(0, 16.4, 0); dish.rotation.x = Math.PI; dish.userData.base = true; cast.add(dish);
+    cyl(0.04, 0.04, 2.0, silver, 0, 17.6, 0, cast, 6);
+    box(1.2, 1.4, 0.8, white, 1.6, 0.7, 0, cast); // charging unit at base
+  }
+  baseItems.push({ name: 'miniCAST', short: 'CAST', x: BASE.cast.x, z: BASE.cast.z, r: 2.4, h: 18, color: '#6ff0ff' });
+
+  // --- LTV: Astrolab CLV-1 unfolded ~4.0 x 2.3 x 2.6 m ---
+  const ltv = group(BASE.ltv.x, BASE.ltv.z);
+  ltv.rotation.y = 0.6;
+  {
+    box(2.0, 0.35, 3.0, silver, 0, 0.95, 0, ltv);
+    box(1.6, 0.9, 0.9, white, 0, 1.55, -0.8, ltv);
+    box(1.8, 0.06, 1.6, solarMat, 0, 2.05, 0.5, ltv);
+    for (const sx of [-1, 1]) for (const sz of [-1, 0, 1]) {
+      const w = cyl(0.5, 0.5, 0.3, wheelMat, sx * 1.0, 0.5, sz * 1.45, ltv, 14); w.rotation.z = Math.PI / 2;
+    }
+  }
+  baseItems.push({ name: 'LTV', short: 'LTV', x: BASE.ltv.x, z: BASE.ltv.z, r: 2.4, h: 2.6, color: '#eafff2' });
+
+  // --- Pressurized rover: JAXA/Toyota Lunar Cruiser 6.0 x 5.2 x 3.8 m ---
+  const cru = group(BASE.cruiser.x, BASE.cruiser.z);
+  cru.rotation.y = -0.4;
+  {
+    box(3.6, 2.3, 5.2, white, 0, 2.35, 0, cru);
+    box(3.0, 0.8, 0.1, dark, 0, 2.8, 2.62, cru); // front windows
+    box(3.6, 0.08, 4.6, solarMat, 0, 3.55, 0, cru);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      const w = cyl(0.8, 0.8, 0.55, wheelMat, sx * 2.25, 0.8, sz * 1.9, cru, 16); w.rotation.z = Math.PI / 2;
+    }
+  }
+  baseItems.push({ name: 'PRESSURIZED ROVER', short: 'PR', x: BASE.cruiser.x, z: BASE.cruiser.z, r: 3.6, h: 3.8, color: '#eafff2' });
+
+  // --- power distribution node with battery storage (dimensions estimated) ---
+  const node = group(BASE.node.x, BASE.node.z);
+  {
+    box(3.0, 2.0, 2.2, white, 0, 1.0, 0, node);
+    box(3.1, 0.3, 2.3, dark, 0, 2.1, 0, node);
+    box(1.2, 1.4, 1.0, silver, 2.2, 0.7, 0, node);
+    box(0.6, 0.6, 0.05, gold, 0, 1.2, 1.12, node);
+  }
+  baseItems.push({ name: 'POWER NODE', short: 'PWR', x: BASE.node.x, z: BASE.node.z, r: 2.8, h: 2.3, color: '#ffd24a' });
+
+  // --- Aalo Atomics reactor placeholder (dimensions estimated; see report) + radiator panel ---
+  const rea = group(BASE.reactor.x, BASE.reactor.z);
+  {
+    box(6.0, 0.4, 3.2, grey, 0, 0.2, 0, rea);
+    const vessel = cyl(1.25, 1.25, 4.2, silver, -1.2, 2.5, 0, rea, 20);
+    cyl(1.3, 1.3, 0.3, dark, -1.2, 4.7, 0, rea, 20);
+    box(2.4, 2.2, 2.4, white, 1.8, 1.5, 0, rea); // power conversion module
+    // radiator panel, vertical, behind
+    const rad = box(7.0, 3.2, 0.08, radMat, 0, 3.4, -2.4, rea);
+    for (const sx of [-3.2, 3.2]) box(0.12, 2.0, 0.12, silver, sx, 1.0, -2.4, rea);
+    void vessel; void rad;
+  }
+  baseItems.push({ name: 'AALO ATOMICS · REACTOR (PLACEHOLDER)', short: 'REACTOR', x: BASE.reactor.x, z: BASE.reactor.z, r: 4.2, h: 5.2, color: '#ffd24a' });
+
+  // --- ground power cables (infrastructure conduits, not rover routes) ---
+  const cable = (a: { x: number; z: number }, b: { x: number; z: number }, off: number) => {
+    const pts: THREE.Vector3[] = [];
+    const n = Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / 2);
+    const dx = b.x - a.x, dz = b.z - a.z, L = Math.hypot(dx, dz);
+    for (let k = 0; k <= n; k++) {
+      const t = k / n;
+      const x = a.x + dx * t - dz / L * off, z = a.z + dz * t + dx / L * off;
+      pts.push(new THREE.Vector3(x, heightAt(x, z) + 0.07, z));
+    }
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const m = new THREE.Mesh(new THREE.TubeGeometry(curve, n, 0.07, 5, false), cableMat); m.userData.base = true;
+    m.frustumCulled = false;
+    scene.add(m);
+  };
+  cable(BASE.reactor, BASE.node, 0);
+  cable(BASE.cast, BASE.node, 0);
+  cable(BASE.node, BASE.hab, 0);
+  cable(BASE.pad, BASE.node, 0.4);
+
+  // clear rocks that overlap structures
+  {
+    const m = new THREE.Matrix4();
+    let idx = 0;
+    for (const mesh of rockMeshes) {
+      for (let n = 0; n < mesh.count; n++) {
+        const i = idx++;
+        const x = rockList[i * 4], z = rockList[i * 4 + 1], rr = rockList[i * 4 + 2] * 0.5;
+        let hit = Math.hypot(x - BASE.pad.x, z - BASE.pad.z) < PAD_R + 1 + rr;
+        for (const b of baseItems) if (Math.hypot(x - b.x, z - b.z) < b.r + 1.5 + rr) hit = true;
+        if (hit) {
+          rockList[i * 4 + 3] = 0; rockList[i * 4 + 2] = 0;
+          mesh.getMatrixAt(n, m); m.scale(new THREE.Vector3(0, 0, 0)); mesh.setMatrixAt(n, m);
+        }
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+}
+// v7: merge static base meshes by material to keep draw calls low on Quest 2
+{
+  scene.updateMatrixWorld(true);
+  const groups = new Map<THREE.Material, THREE.BufferGeometry[]>();
+  const remove: THREE.Mesh[] = [];
+  const baseRoots = new Set<THREE.Object3D>();
+  scene.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || (m as THREE.InstancedMesh).isInstancedMesh || (o as THREE.Sprite).isSprite) return;
+    if (Array.isArray(m.material)) return;
+    // only meshes created for the base: tagged via userData
+    if (!m.userData.base) return;
+    if (m.userData.noMerge) return;
+    let g = m.geometry.clone();
+    if (g.index) g = g.toNonIndexed();
+    g.applyMatrix4(m.matrixWorld);
+    for (const k of Object.keys(g.attributes)) if (k !== 'position' && k !== 'normal' && k !== 'uv') g.deleteAttribute(k);
+    const arr = groups.get(m.material) ?? [];
+    arr.push(g); groups.set(m.material, arr);
+    remove.push(m);
+  });
+  for (const m of remove) m.parent?.remove(m);
+  for (const [mat, arr] of groups) {
+    const merged = mergeGeometries(arr, false);
+    if (!merged) continue;
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+  }
+  void baseRoots;
+}
+function structurePenetration(b: BaseItem, px: number, pz: number, h: number): number {
+  const dx = b.x - px, dz = b.z - pz;
+  const fwd = -dx * Math.sin(h) - dz * Math.cos(h);
+  const right = dx * Math.cos(h) - dz * Math.sin(h);
+  const cf = THREE.MathUtils.clamp(fwd, -FOOT_L / 2, FOOT_L / 2);
+  const cr = THREE.MathUtils.clamp(right, -FOOT_W / 2, FOOT_W / 2);
+  const d = Math.hypot(fwd - cf, right - cr);
+  const inside = Math.abs(fwd) <= FOOT_L / 2 && Math.abs(right) <= FOOT_W / 2;
+  return inside ? b.r + d : b.r - d;
+}
+const qStruct = { i: -1 };
+function blockingStructureAt(px: number, pz: number, h: number): number {
+  qStruct.i = -1;
+  let worst = 0;
+  for (let i = 0; i < baseItems.length; i++) {
+    const pen = structurePenetration(baseItems[i], px, pz, h);
+    if (pen > worst) { worst = pen; qStruct.i = i; }
+  }
+  return qStruct.i;
+}
+let structBlocked = false, structName = '';
+function updateBaseTrackers() {
+  // miniCAST solar wing faces the Sun in azimuth (vertical wing)
+  for (const t of baseTrackers) {
+    t.rotation.y = Math.atan2(sunDir.x, sunDir.z);
+  }
+}
+
 const GRID = 10;
 const gridMap = new Map<number, number[]>();
 const gkey = (gx: number, gz: number) => (gx + 512) * 4096 + (gz + 512);
@@ -858,43 +1144,63 @@ function boundaryDist() {
 }
 
 // label pool (billboards in world, positioned on real entities)
-const LABEL_N = 6;
+const LABEL_N = 12;
 const labelPool: THREE.Sprite[] = [];
 const labelCanvas: HTMLCanvasElement[] = [];
 const labelTex: THREE.CanvasTexture[] = [];
 const labelLast: string[] = [];
 for (let i = 0; i < LABEL_N; i++) {
-  const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 192;
+  const cv = document.createElement('canvas'); cv.width = 2048; cv.height = 192;
   const tx = new THREE.CanvasTexture(cv); tx.colorSpace = THREE.SRGBColorSpace;
   const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tx, transparent: true, depthWrite: false, depthTest: false }));
-  sp.renderOrder = 998; sp.visible = false; sp.scale.set(6, 1.125, 1);
+  sp.renderOrder = 1001; (sp.material as THREE.SpriteMaterial).toneMapped = false; sp.visible = false; sp.scale.set(6, 1.125, 1);
   scene.add(sp);
   labelPool.push(sp); labelCanvas.push(cv); labelTex.push(tx); labelLast.push('');
+}
+const clearImageCache = new Map<HTMLCanvasElement, ImageData>();
+function clearOverlayCanvas(c: CanvasRenderingContext2D) {
+  // Some browsers leave previous pixels when clearing a canvas that has been uploaded as a WebGL texture.
+  const cv = c.canvas;
+  let blank = clearImageCache.get(cv);
+  if (!blank) { blank = c.createImageData(cv.width, cv.height); clearImageCache.set(cv, blank); }
+  c.putImageData(blank, 0, 0);
 }
 function setLabel(i: number, text: string, x: number, y: number, z: number, dist: number, color: string, size: number) {
   const sp = labelPool[i];
   if (labelLast[i] !== text + color) {
     labelLast[i] = text + color;
     const c = labelCanvas[i].getContext('2d')!;
-    c.clearRect(0, 0, 1024, 192);
+    clearOverlayCanvas(c);
     c.strokeStyle = color; c.lineWidth = 3;
     c.shadowColor = color; c.shadowBlur = 8;
     // corner brackets
-    const L = 36, x0 = 12, y0 = 12, x1 = 1012, y1 = 180;
+    const L = 36, x0 = 12, y0 = 12, x1 = 2036, y1 = 180;
     c.beginPath();
     c.moveTo(x0, y0 + L); c.lineTo(x0, y0); c.lineTo(x0 + L, y0);
     c.moveTo(x1 - L, y0); c.lineTo(x1, y0); c.lineTo(x1, y0 + L);
     c.moveTo(x1, y1 - L); c.lineTo(x1, y1); c.lineTo(x1 - L, y1);
     c.moveTo(x0 + L, y1); c.lineTo(x0, y1); c.lineTo(x0, y1 - L);
     c.stroke();
-    c.lineWidth = 10; c.strokeStyle = 'rgba(0,0,0,0.85)'; c.lineJoin = 'round'; c.font = 'bold 84px "Courier New", monospace'; c.strokeText(text, 512, 100);
-    c.font = 'bold 84px "Courier New", monospace'; c.fillStyle = color; c.textAlign = 'center'; c.textBaseline = 'middle';
-    c.fillText(text, 512, 100);
+    c.lineWidth = 10; c.strokeStyle = 'rgba(0,0,0,0.85)'; c.lineJoin = 'round'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    let fs = 84; c.font = 'bold ' + fs + 'px "Courier New", monospace';
+    while (c.measureText(text).width > 1960 && fs > 40) { fs -= 4; c.font = 'bold ' + fs + 'px "Courier New", monospace'; }
+    c.strokeText(text, 1024, 100);
+    c.fillStyle = color;
+    c.fillText(text, 1024, 100);
+    c.globalCompositeOperation = 'destination-over';
+    const textW = c.measureText(text).width;
+    c.shadowBlur = 0;
+    c.fillStyle = 'rgba(0,0,0,0.55)';
+    c.fillRect(1024 - textW / 2 - 24, 40, textW + 48, 120);
+    c.globalCompositeOperation = 'source-over';
+    sp.userData.frac = Math.min(1, (c.measureText(text).width + 120) / 2048);
+    labelTex[i].needsUpdate = true; // upload changed text; otherwise labels keep their initial content
   }
   sp.position.set(x, y - 0.35 * size, z);
+  sp.userData.baseLabel = false;
   const sc = THREE.MathUtils.clamp(dist * 0.22, 3.2, 45) * size;
-  sp.scale.set(sc, sc * 96 / 512, 1);
-  (sp.material as THREE.SpriteMaterial).opacity = THREE.MathUtils.clamp(1.15 - dist / 110, 0.25, 1);
+  sp.scale.set(sc * 2, sc * 96 / 512, 1);
+  (sp.material as THREE.SpriteMaterial).opacity = sp.userData.baseLabel ? 0.95 : THREE.MathUtils.clamp(1.15 - dist / 110, 0.65, 1);
   sp.visible = true;
 }
 const _camPos = new THREE.Vector3(), _camDir = new THREE.Vector3(), _toT = new THREE.Vector3();
@@ -906,8 +1212,117 @@ function inView(x: number, y: number, z: number) {
 }
 const GREEN = '#5dff9a', AMBER = '#ffd24a', RED = '#ff5a5a', CYAN = '#6ff0ff';
 
+
+// v7: keep floating labels out of the HUD text columns, off the heading tape and centre status, and from overlapping each other.
+// Labels in a side column slide inward to the nearest clear spot beside it (dropping just under the centre status block if needed).
+// Labels are never pushed down onto the rover and never hidden for being low.
+const _lp = new THREE.Vector3(), _lcam = new THREE.Vector3(), _lright = new THREE.Vector3(), _lup = new THREE.Vector3(), _lq = new THREE.Quaternion();
+function layoutLabels() {
+  camera.updateMatrixWorld();
+  camera.getWorldPosition(_lcam);
+  camera.getWorldQuaternion(_lq);
+  _lright.set(1, 0, 0).applyQuaternion(_lq);
+  _lup.set(0, 1, 0).applyQuaternion(_lq);
+  const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  type L = { sp: THREE.Sprite; sx: number; sy: number; sx0: number; sy0: number; hw: number; hh: number; dist: number };
+  const ls: L[] = [];
+  for (const sp of labelPool) {
+    if (!sp.visible) continue;
+    _lp.copy(sp.position).project(camera);
+    if (_lp.z > 1 || _lp.z < -1 || Math.abs(_lp.x) > 1.25) continue;
+    _toT.copy(sp.position).applyMatrix4(camera.matrixWorldInverse);
+    const dist = Math.max(0.5, -_toT.z); // depth along the camera axis determines projected size
+    const frac = (sp.userData.frac as number) || 0.6;
+    const hw = (sp.scale.x / 2) * frac / (2 * dist * tanV * camera.aspect) + 0.004;
+    const hh = (sp.scale.y / 2) * 0.9 / (2 * dist * tanV) + 0.003;
+    const sx = (_lp.x + 1) / 2, sy = (1 - _lp.y) / 2;
+    ls.push({ sp, sx, sy, sx0: sx, sy0: sy, hw, hh, dist });
+  }
+
+  // Project the actual curved HUD regions so exclusion zones follow the HUD when the user looks around.
+  type Z = [number, number, number, number];
+  const zones: Z[] = [];
+  hudPanel.updateMatrixWorld(true);
+  const hp = new THREE.Vector3();
+  const hudZone = (u0: number, u1: number, v0: number, v1: number) => {
+    // Split wide regions into smaller pieces to follow the curved visor.
+    const pieces = Math.max(1, Math.ceil((u1 - u0) / 0.1));
+    for (let k = 0; k < pieces; k++) {
+      const a = u0 + (u1 - u0) * k / pieces, b = u0 + (u1 - u0) * (k + 1) / pieces;
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      let valid = true;
+      for (let i = 0; i <= 2; i++) for (let j = 0; j <= 2; j++) {
+        const u = a + (b - a) * i / 2, v = v0 + (v1 - v0) * j / 2;
+        const theta = Math.PI + HUD_ARC / 2 - u * HUD_ARC;
+        hp.set(HUD_R * Math.sin(theta), HUD_H * (0.5 - v / 768), HUD_R * Math.cos(theta));
+        hudPanel.localToWorld(hp);
+        hp.applyMatrix4(camera.matrixWorldInverse);
+        if (hp.z >= -0.05) { valid = false; continue; }
+        hp.applyMatrix4(camera.projectionMatrix);
+        const x = (hp.x + 1) / 2, y = (1 - hp.y) / 2;
+        x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      }
+      if (valid) zones.push([x0 - 0.006, x1 + 0.006, y0 - 0.006, y1 + 0.006]);
+    }
+  };
+  hudZone(0, 1, 0, 112);       // heading tape
+  hudZone(0.455, 0.545, 112, 184); // heading box
+  for (const t of hudTextBounds) hudZone((t[0] - 24) / 2048, (t[1] + 24) / 2048, t[2] - 6, t[3] + 6);
+  // Protect each side readout column as a whole, including gaps between its lines.
+  const leftColumn = hudTextBounds.filter(t => Math.abs(t[0] - 28) < 1);
+  const rightColumn = hudTextBounds.filter(t => Math.abs(t[1] - 2020) < 1);
+  for (const column of [leftColumn, rightColumn]) {
+    if (!column.length) continue;
+    hudZone(
+      Math.max(0, Math.min(...column.map(t => t[0])) - 16) / 2048,
+      Math.min(2048, Math.max(...column.map(t => t[1])) + 16) / 2048,
+      Math.min(...column.map(t => t[2])) - 6,
+      Math.max(...column.map(t => t[3])) + 6
+    );
+  }
+  hudZone((790 - 170) / 2048, (790 + 210) / 2048, 405, 745); // radar and its tags
+
+  if (viewIdx === 2) zones.push([0.40, 0.60, 0.40, 0.95]);
+  else if (viewIdx === 0) zones.push([0.26, 0.74, 0.76, 1.0]);
+  else zones.push([0.40, 0.60, 0.62, 1.0]);
+  const hitZ = (x: number, y: number, hw: number, hh: number, z: Z) =>
+    x + hw > z[0] && x - hw < z[1] && y + hh > z[2] && y - hh < z[3];
+  const inAny = (l: L, x: number, y: number) => zones.some((z) => hitZ(x, y, l.hw, l.hh, z));
+  const overlap = (l: L, x: number, y: number, o: L) => Math.abs(x - o.sx) < l.hw + o.hw + 0.006 && Math.abs(y - o.sy) < l.hh + o.hh + 0.006;
+  const pri = (l: L) => { const t = labelLast[labelPool.indexOf(l.sp)] || ''; return l.sp.userData.baseLabel ? 0 : t.startsWith('ROCK') ? 3 : t.startsWith('EARTH') || t.startsWith('SUN') ? 2 : 1; };
+  ls.sort((a, b) => pri(a) - pri(b) || a.dist - b.dist);
+  const placed: L[] = [];
+  for (const l of ls) {
+    const ok = (x: number, y: number) =>
+      x - l.hw > 0.005 && x + l.hw < 0.995 && y - l.hh > 0.005 && y + l.hh < 0.90 && !inAny(l, x, y) && !placed.some((o) => overlap(l, x, y, o));
+    if (!ok(l.sx, l.sy)) {
+      let best: [number, number, number] | null = null;
+      for (let rad = 1; rad <= 32; rad++) {
+        const d = rad * 0.01;
+        if (best && d > best[2]) break;
+        for (let ang = 0; ang < 32; ang++) {
+          const th = ang / 32 * Math.PI * 2;
+          const x = l.sx0 + Math.cos(th) * d, y = l.sy0 + Math.sin(th) * d;
+          if (!ok(x, y)) continue;
+          const cost = Math.hypot(x - l.sx0, (y - l.sy0) * 1.1);
+          if (!best || cost < best[2]) best = [x, y, cost];
+        }
+      }
+      if (best) { l.sx = best[0]; l.sy = best[1]; }
+      else l.sp.visible = false;
+    }
+    if (l.sp.visible) placed.push(l);
+  }
+  (window as unknown as { __ls?: unknown }).__ls = ls.map((l) => [labelLast[labelPool.indexOf(l.sp)].replace(/#.*$/, ''), +l.sx0.toFixed(3), +l.sy0.toFixed(3), +l.sx.toFixed(3), +l.sy.toFixed(3), +l.hw.toFixed(3), +l.hh.toFixed(3), l.sp.visible ? 'shown' : 'hidden']);
+  for (const l of ls) {
+    const dx = l.sx - l.sx0, dy = l.sy - l.sy0;
+    if (Math.abs(dx) > 1e-4) l.sp.position.addScaledVector(_lright, dx * 2 * l.dist * tanV * camera.aspect);
+    if (Math.abs(dy) > 1e-4) l.sp.position.addScaledVector(_lup, -dy * 2 * l.dist * tanV);
+  }
+}
 function updateLabels() {
   for (const sp of labelPool) sp.visible = false;
+  
   if (hudMode !== 0) return;
   let n = 0;
   // nearest rocks (real instances), within 60 m and in view
@@ -919,7 +1334,7 @@ function updateLabels() {
     for (let j = 0; j < a.length; j++) cand.push(a[j]);
   }
   cand.sort((a, b) => Math.hypot(rockList[a * 4] - rx, rockList[a * 4 + 1] - rz) - Math.hypot(rockList[b * 4] - rx, rockList[b * 4 + 1] - rz));
-  for (let j = 0; j < cand.length && n < 3; j++) {
+  for (let j = 0; j < cand.length && n < 2; j++) {
     const i = cand[j], x = rockList[i * 4], z = rockList[i * 4 + 1], size = rockList[i * 4 + 2];
     const d = Math.hypot(x - rx, z - rz);
     if (d > 60 || size < 0.35) continue;
@@ -936,6 +1351,18 @@ function updateLabels() {
       setLabel(n++, t, x, y, z, qHaz.d, RED, 1.3);
     }
   }
+  // v7: moon-base structures, nearest first, within 260 m and in view
+  const order = baseItems.map((b, i) => ({ i, d: Math.hypot(b.x - rx, b.z - rz) })).sort((a, b) => a.d - b.d);
+  for (const o of order) {
+    if (n >= LABEL_N || o.d > 260) break;
+    const b = baseItems[o.i];
+    const y = heightAt(b.x, b.z) + b.h + 1.5;
+    if (!inView(b.x, Math.min(y, heightAt(b.x, b.z) + 12), b.z) && !inView(b.x, heightAt(b.x, b.z) + 2, b.z)) continue;
+    const ly = b.h > 15 ? heightAt(b.x, b.z) + Math.min(b.h * 0.55, 30) : y;
+    let t = (b.short === 'REACTOR' ? 'AALO REACTOR (PLACEHOLDER)' : b.name) + ' · ' + o.d.toFixed(0) + 'm';
+    setLabel(n++, t, b.x, ly, b.z, Math.max(o.d, 25), b.color, b.h > 15 ? 1.05 : 0.95);
+    labelPool[n - 1].userData.baseLabel = true; (labelPool[n - 1].material as THREE.SpriteMaterial).opacity = 0.95;
+  }
   // Earth / Sun sprites, only when in view
   const sky: [THREE.Object3D | undefined, string][] = [[scene.getObjectByName('earth'), 'EARTH'], [scene.getObjectByName('sun'), 'SUN']];
   for (const [o, name] of sky) {
@@ -948,8 +1375,8 @@ function updateLabels() {
     const py = heightAt(rx, rz) + (o.position.y - heightAt(rx, rz)) / L * 120 - 6;
     setLabel(n++, name + ' · BRG ' + az.toFixed(0).padStart(3, '0') + '°', px, py, pz, 60, name === 'SUN' ? AMBER : CYAN, 1.2);
   }
+  if (!(window as unknown as { __nolayout?: boolean }).__nolayout) layoutLabels();
 }
-
 function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: number) {
   ctx.save();
   ctx.strokeStyle = 'rgba(93,255,154,0.75)'; ctx.lineWidth = 3;
@@ -977,6 +1404,36 @@ function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: n
   };
   for (let i = 0; i < rockList.length; i += 4) if (rockList[i + 2] >= 0.3) plot(rockList[i], rockList[i + 1], 'rgba(111,240,255,0.9)', 2.2, 0);
   for (let i = 0; i < hazX.length; i++) plot(hazX[i], hazZ[i], 'rgba(255,90,90,0.55)', 1.6, 1);
+  // v7 base structures: blips with short tags (within 100 m ring; farther ones clamped to rim)
+  const radarTags: { x0: number; y0: number; x1: number; y1: number }[] = [];
+  for (const b of baseItems) {
+    const dx = b.x - rx, dz = b.z - rz;
+    const fwd = -dx * sh - dz * ch, right = dx * ch - dz * sh;
+    const d = Math.hypot(dx, dz);
+    const k = d > 100 ? 100 / d : 1;
+    const px = cx + right * k / 100 * rad, py = cy - fwd * k / 100 * rad;
+    ctx.fillStyle = b.color; ctx.strokeStyle = b.color; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(px, py - 7); ctx.lineTo(px + 7, py); ctx.lineTo(px, py + 7); ctx.lineTo(px - 7, py); ctx.closePath(); ctx.fill();
+    ctx.font = 'bold 22px "Courier New", monospace';
+    const tw = ctx.measureText(b.short).width;
+    // try candidate slots around the blip (right, left, above, below, diagonals) and take the first clear one
+    const cands: [number, number][] = [
+      [px + 10, py + 6], [px - 10 - tw, py + 6],
+      [px + 10, py - 16], [px - 10 - tw, py - 16],
+      [px + 10, py + 28], [px - 10 - tw, py + 28],
+      [px - tw / 2, py - 18], [px - tw / 2, py + 30],
+      [px + 10, py - 38], [px - 10 - tw, py + 50], [px + 10, py + 50], [px - 10 - tw, py - 38],
+    ];
+    let tx = cands[0][0], ty = cands[0][1];
+    for (const [cx2, cy2] of cands) {
+      const clear = !radarTags.some((t) => cx2 < t.x1 + 2 && cx2 + tw > t.x0 - 2 && cy2 - 12 < t.y1 + 2 && cy2 + 12 > t.y0 - 2);
+      if (clear) { tx = cx2; ty = cy2; break; }
+    }
+    radarTags.push({ x0: tx, y0: ty - 12, x1: tx + tw, y1: ty + 12 });
+    ctx.textAlign = 'left';
+    ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.strokeText(b.short, tx, ty);
+    ctx.fillStyle = b.color; ctx.fillText(b.short, tx, ty);
+  }
   // rover symbol
   ctx.fillStyle = GREEN; ctx.beginPath(); ctx.moveTo(cx, cy - 8); ctx.lineTo(cx - 6, cy + 6); ctx.lineTo(cx + 6, cy + 6); ctx.closePath(); ctx.fill();
   ctx.restore();
@@ -986,11 +1443,23 @@ function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: n
 let hudTimer = 0;
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
 let turnState = 0;
+const hudTextBounds: [number, number, number, number][] = [];
 function hudText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, font: string, color: string, align: CanvasTextAlign = 'left') {
   ctx.font = font; ctx.textAlign = align;
   ctx.lineJoin = 'round';
   ctx.lineWidth = 8; ctx.strokeStyle = 'rgba(0,0,0,0.82)';
   ctx.shadowBlur = 0;
+  {
+    const tw = ctx.measureText(text).width;
+    const fs = parseFloat(font.replace('bold ', '')) || 40;
+    const x0 = align === 'right' ? x - tw : align === 'center' ? x - tw / 2 : x;
+    hudTextBounds.push([x0, x0 + tw, y - fs * 0.62, y + fs * 0.62]);
+    // Dark backing follows each readout, without covering a large part of the scene.
+    if (hudMode === 0 && (x <= 28 || x >= ctx.canvas.width - 28)) {
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(x0 - 8, y - fs * 0.62, tw + 16, fs * 1.24);
+    }
+  }
   ctx.strokeText(text, x, y);
   ctx.shadowColor = 'rgba(60,255,140,0.8)'; ctx.shadowBlur = 10;
   ctx.fillStyle = color; ctx.fillText(text, x, y);
@@ -1003,7 +1472,8 @@ function drawHUD(fps: number) {
   const col = s > NOGO ? RED : s > CAUTION ? AMBER : GREEN;
   const hdg = ((THREE.MathUtils.radToDeg(-heading) % 360) + 360) % 360;
   const card = COMPASS[Math.round(hdg / 22.5) % 16];
-  ctx.clearRect(0, 0, W, H);
+  clearOverlayCanvas(ctx);
+  hudTextBounds.length = 0;
   if (hudMode === 2) { hudTex.needsUpdate = true; updateLabels(); return; }
   const G = 'rgba(93,255,154,0.95)';
   ctx.textBaseline = 'middle';
@@ -1036,15 +1506,17 @@ function drawHUD(fps: number) {
   let banner: string, bcol = GREEN;
   const spd = Math.abs(curSpeed);
   if (rockBlocked) { banner = 'BLOCKED · ROCK ' + rockBlockSize.toFixed(1) + 'm'; bcol = RED; }
+  else if (structBlocked) { banner = 'BLOCKED · ' + structName; bcol = RED; }
   else if (avoidOn && avoidStopped) { banner = 'AVOID · NO SAFE PATH'; bcol = RED; }
   else if (blocked) { banner = 'HOLD — NO-GO SLOPE'; bcol = RED; }
   else if (spd < 0.03 && Math.abs(turnState) > 0.2) banner = turnState > 0 ? 'TURNING LEFT' : 'TURNING RIGHT';
   else if (spd < 0.03) banner = 'STOPPED · READY';
   else if (curSpeed < 0) banner = 'REVERSING · ' + spd.toFixed(1) + ' m/s';
   else banner = 'DRIVING ' + card + ' · ' + spd.toFixed(1) + ' m/s';
-  hudText(ctx, banner, cx, 236, 'bold 56px "Courier New", monospace', bcol, 'center');
-  hudText(ctx, status + ' ' + s.toFixed(1) + '°', cx - 400, 236, 'bold 50px "Courier New", monospace', col, 'center');
-  hudText(ctx, 'v6 · HUD ' + HUD_MODES[hudMode], cx + 470, 236, 'bold 50px "Courier New", monospace', '#ffe45c', 'center');
+  hudText(ctx, banner, cx, 236, 'bold 50px "Courier New", monospace', bcol, 'center');
+  hudText(ctx, status + ' ' + s.toFixed(1) + '°', cx - 480, 236, 'bold 42px "Courier New", monospace', col, 'center');
+  hudText(ctx, 'v7 · HUD ' + HUD_MODES[hudMode], cx + 470, 236, 'bold 50px "Courier New", monospace', '#ffe45c', 'center');
+  if (hudMode === 0) hudText(ctx, 'NASA STANDOFF 1–2 km (compressed for sim)', cx, 282, 'bold 30px "Courier New", monospace', 'rgba(200,230,255,0.95)', 'center');
 
   if (hudMode === 0) {
     // LEFT column (upper-left edge): hazards and ranges
@@ -1230,7 +1702,7 @@ function computeAvoid(driverSteer: number, dir: number, dt: number): number {
       if (slopeBlockedAt(px, pz, sHere)) { safe = false; break; }
       maxSlope = Math.max(maxSlope, slopeAt(px, pz));
       const hit = blockingRockAt(px, pz, h, 0.0);
-      if (hit >= 0) { safe = false; break; }
+      if (hit >= 0 || blockingStructureAt(px, pz, h) >= 0) { safe = false; break; }
       // clearance margin
       const gx0 = Math.floor(px / GRID), gz0 = Math.floor(pz / GRID);
       for (let gx = gx0 - 1; gx <= gx0 + 1; gx++) for (let gz = gz0 - 1; gz <= gz0 + 1; gz++) {
@@ -1305,7 +1777,7 @@ renderer.setAnimationLoop(() => {
   heading += turn2;
   turnState = steer;
 
-  blocked = false; rockBlocked = false; avoidStopped = false;
+  blocked = false; rockBlocked = false; avoidStopped = false; structBlocked = false;
   if (avoidOn && avoidState === 'STOPPED') { curSpeed = 0; }
   if (curSpeed !== 0) {
     const nx = rx - Math.sin(heading) * curSpeed * dt;
@@ -1320,6 +1792,8 @@ renderer.setAnimationLoop(() => {
       if (avoidOn && avoidState === 'STOPPED' && Math.abs(curSpeed) > 0) { blocked = true; curSpeed = 0; avoidStopped = true; }
       else if (hit >= 0 && rockPenetration(hit, nx, nz, heading) > hitNow + 1e-4) {
         rockBlocked = true; rockBlockSize = rockList[hit * 4 + 3]; blocked = true; curSpeed = 0;
+      } else if (blockingStructureAt(nx, nz, heading) >= 0 && structurePenetration(baseItems[qStruct.i], nx, nz, heading) > structurePenetration(baseItems[qStruct.i], rx, rz, heading) + 1e-4) {
+        structBlocked = true; structName = baseItems[qStruct.i].short; blocked = true; curSpeed = 0;
       } else {
         distance += Math.hypot(nx - rx, nz - rz);
         rx = nx; rz = nz;
@@ -1328,6 +1802,7 @@ renderer.setAnimationLoop(() => {
   }
   conform(dt);
   updateSolar(dt);
+  updateBaseTrackers();
   for (const w of wheels) w.rotation.x += (curSpeed * dt) / 0.2286;
 
   // look offsets: in VR the headset supplies orientation; apply right-stick/drag yaw offset to rig
@@ -1355,6 +1830,7 @@ window.addEventListener('resize', () => {
 
 document.getElementById('loading')!.style.display = 'none';
 (window as unknown as { __mmvr: unknown }).__mmvr = {
+  dbgLabels: () => labelPool.map((sp, i) => ({ scr: sp.position.clone().project(camera).toArray().map((v: number) => +v.toFixed(2)), i, v: sp.visible, t: labelLast[i], op: (sp.material as THREE.SpriteMaterial).opacity, sx: +sp.scale.x.toFixed(1), sy: +sp.scale.y.toFixed(2), p: sp.position.toArray().map((v) => +v.toFixed(1)) })),
   setPose: (x: number, z: number, h: number) => { rx = x; rz = z; heading = h; curSpeed = 0; blocked = false; rockBlocked = false; conform(1); },
   rocks: () => rockList.slice(),
   state: () => ({ rx, rz, heading, curSpeed, blocked, slope: slopeAt(rx, rz), overlayOn, viewIdx, speedIdx, fps: fpsAvg, hudMode, glbRoverLoaded, hudPng: hudCanvas.toDataURL(), solarAzDeg, solarElDeg, solarCosLoss, solarClamped, solarPts: solarPts.length/3, dbgBest: _dbgBest, restClip: solarPoseClips(0,0), dots: (()=>{const o:string[]=[]; const n=new THREE.Vector3(); for(let a=-180;a<180;a+=30){let t=''; for(let e=-60;e<=60;e+=20){panelNormal(a*Math.PI/180,e*Math.PI/180,n); t+=n.dot(_sunLocal).toFixed(2)+' ';} o.push(a+':'+t);} return o;})(), clipSamples: (()=>{const o:string[]=[]; for(let a=-180;a<180;a+=30){let t=''; for(let e=-60;e<=60;e+=20) t+= solarPoseClips(a*Math.PI/180,e*Math.PI/180)?'X':'.'; o.push(a+':'+t);} return o.join(' ');})(), ptsSample: solarPts.slice(0,9), avoidOn, avoidState, rockBlocked, sunLocal: _sunLocal.toArray(), calls: renderer.info.render.calls, tris: renderer.info.render.triangles }),
