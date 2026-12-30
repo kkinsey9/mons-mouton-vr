@@ -8,52 +8,26 @@ import { GEOM, DEFAULT_MITIGATION, MitigationConfig } from './sim/config';
 import { RockerBogieSim, RoverSimTelemetry } from './sim/rockerBogiePhysics';
 import { RoverVisualAssembly } from './sim/roverVisuals';
 import { SwerveMode, SWERVE_MODES, SWERVE_MODE_LABELS } from './sim/swerve';
+import { QuadtreeTerrain } from './sim/quadtreeTerrain';
+interface OrbitalBoulderFile { boulders: [number, number, number, number][]; }
+import { generateChallengeField, challengeHeightDelta, ChallengeField } from './sim/challenge';
+import { AutonomousNavigator, NavOutput, AutoNavRunLog, RockSourceTag, senseLimelight4Stereo, WorldObstacleInput } from './sim/autonav';
 
-// ---------- terrain data ----------
-interface TerrainFile {
-  meta: {
-    grid: { rows: number; cols: number; cell_m: number };
-    center: { lat_deg: number; lon_deg: number };
-    elevation_m_moon_me: { min: number; max: number; median: number };
-  };
-  elev_m: number[];
-  slope_deg: number[];
-}
-
+// ---------- v9 full-mesa quadtree terrain (1,857.25 km² Mons Mouton Summit Mesa) ----------
 const NOGO = 15;
 const CAUTION = 12;
 const SPEEDS = [0.5, 1.5, 4.0];
-const VIEWS = ['Cockpit', '2.2 m Mast Cam', 'Chase Cam', 'Wheel Cam'] as const;
+const VIEWS = ['Cockpit', '2.2 m Mast Cam', 'Chase Cam', 'Wheel Cam', 'Mesa Overview'] as const;
 
-const data: TerrainFile = await (await fetch(import.meta.env.BASE_URL + 'terrain.json')).json();
-const ROWS = data.meta.grid.rows, COLS = data.meta.grid.cols, CELL = data.meta.grid.cell_m;
-const E0 = data.meta.elevation_m_moon_me.median;
-const HALF_X = ((COLS - 1) * CELL) / 2, HALF_Z = ((ROWS - 1) * CELL) / 2;
-const elev = Float32Array.from(data.elev_m);
-const slope = Float32Array.from(data.slope_deg);
+let qTerrain!: QuadtreeTerrain;
+let E0 = 6046.3;
+let HALF_X = 32000;
+let HALF_Z = 32000;
 
-// world: +x east, -z north. row 0 = north edge.
-function heightAt(x: number, z: number): number {
-  const fc = THREE.MathUtils.clamp((x + HALF_X) / CELL, 0, COLS - 1.0001);
-  const fr = THREE.MathUtils.clamp((z + HALF_Z) / CELL, 0, ROWS - 1.0001);
-  const c0 = Math.floor(fc), r0 = Math.floor(fr), tx = fc - c0, tz = fr - r0;
-  const h00 = elev[r0 * COLS + c0], h10 = elev[r0 * COLS + c0 + 1];
-  const h01 = elev[(r0 + 1) * COLS + c0], h11 = elev[(r0 + 1) * COLS + c0 + 1];
-  return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz - E0;
-}
-function terrainNormalAt(x: number, z: number): { x: number; y: number; z: number } {
-  const eps = 0.25;
-  const dhx = (heightAt(x + eps, z) - heightAt(x - eps, z)) / (2 * eps);
-  const dhz = (heightAt(x, z + eps) - heightAt(x, z - eps)) / (2 * eps);
-  const len = Math.hypot(dhx, 1, dhz);
-  return { x: -dhx / len, y: 1 / len, z: -dhz / len };
-}
-function slopeAt(x: number, z: number): number {
-  const c = Math.round(THREE.MathUtils.clamp((x + HALF_X) / CELL, 0, COLS - 1));
-  const r = Math.round(THREE.MathUtils.clamp((z + HALF_Z) / CELL, 0, ROWS - 1));
-  return slope[r * COLS + c];
-}
-const inBounds = (x: number, z: number, m = 3) => Math.abs(x) <= HALF_X - m && Math.abs(z) <= HALF_Z - m;
+function heightAt(x: number, z: number): number { return qTerrain.heightAt(x, z); }
+function terrainNormalAt(x: number, z: number): { x: number; y: number; z: number } { return qTerrain.normalAt(x, z); }
+function slopeAt(x: number, z: number): number { return qTerrain.slopeAt(x, z); }
+const inBounds = (x: number, z: number, m = 25) => qTerrain.inBounds(x, z, m);
 
 // ---------- renderer / scene ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
@@ -67,7 +41,7 @@ document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000000);
-const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 6000);
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 85000);
 
 // ---------- procedural lunar regolith texture set (1024) ----------
 const TEX = 1024;
@@ -158,90 +132,17 @@ function makeRegolithSet() {
   return { map: mk(alb, true), normalMap: mk(nrm, false), roughnessMap: mk(rgh, false) };
 }
 
-function cr(p0: number, p1: number, p2: number, p3: number, t: number) {
-  return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (-p0 + 3 * p1 - 3 * p2 + p3) * t * t * t);
-}
-function demBicubic(fc: number, fr: number) {
-  const c1 = Math.floor(fc), r1 = Math.floor(fr), tx = fc - c1, ty = fr - r1;
-  const E = (r: number, c: number) => elev[THREE.MathUtils.clamp(r, 0, ROWS - 1) * COLS + THREE.MathUtils.clamp(c, 0, COLS - 1)];
-  const rows: number[] = [];
-  for (let j = -1; j <= 2; j++) rows.push(cr(E(r1 + j, c1 - 1), E(r1 + j, c1), E(r1 + j, c1 + 1), E(r1 + j, c1 + 2), tx));
-  return cr(rows[0], rows[1], rows[2], rows[3], ty);
-}
-function slopeBilinear(fc: number, fr: number) {
-  const c0 = Math.floor(fc), r0 = Math.floor(fr), tx = fc - c0, ty = fr - r0;
-  const S = (r: number, c: number) => slope[THREE.MathUtils.clamp(r, 0, ROWS - 1) * COLS + THREE.MathUtils.clamp(c, 0, COLS - 1)];
-  return (S(r0, c0) * (1 - tx) + S(r0, c0 + 1) * tx) * (1 - ty) + (S(r0 + 1, c0) * (1 - tx) + S(r0 + 1, c0 + 1) * tx) * ty;
-}
-
-const DENSE = 256;
-const geo = new THREE.PlaneGeometry((COLS - 1) * CELL, (ROWS - 1) * CELL, DENSE - 1, DENSE - 1);
-geo.rotateX(-Math.PI / 2);
-const vslope = new Float32Array(DENSE * DENSE);
-{
-  const pos = geo.attributes.position as THREE.BufferAttribute;
-  for (let i = 0; i < pos.count; i++) {
-    const fc = ((pos.getX(i) + HALF_X) / CELL), fr = ((pos.getZ(i) + HALF_Z) / CELL);
-    pos.setY(i, demBicubic(fc, fr) - E0);
-    vslope[i] = slopeBilinear(fc, fr);
-  }
-  geo.computeVertexNormals();
-}
-const baseColors = new Float32Array(geo.attributes.position.count * 3);
-{
-  const nrm = geo.attributes.normal as THREE.BufferAttribute;
-  for (let i = 0; i < nrm.count; i++) {
-    const s = vslope[i] / 25;
-    const v = 0.86 + 0.14 * Math.min(1, s) + 0.04 * nrm.getY(i);
-    baseColors[i * 3] = v; baseColors[i * 3 + 1] = v * 0.99; baseColors[i * 3 + 2] = v * 0.96;
-  }
-}
-geo.setAttribute('color', new THREE.BufferAttribute(baseColors.slice(), 3));
 const regolith = makeRegolithSet();
-const terrainMat = new THREE.MeshStandardMaterial({
-  map: regolith.map, normalMap: regolith.normalMap, roughnessMap: regolith.roughnessMap,
-  normalScale: new THREE.Vector2(0.06, 0.06), vertexColors: true, roughness: 1.0, metalness: 0.0,
-});
-const terrain = new THREE.Mesh(geo, terrainMat);
-terrainMat.side = THREE.DoubleSide;
-terrain.frustumCulled = false;
-scene.add(terrain);
-
-// skirt so edges don't show void
-{
-  const skirtMat = new THREE.MeshStandardMaterial({ color: 0x6f6c66, roughness: 1 });
-  const mk = (ax: 'x' | 'z', sign: number) => {
-    const n = ax === 'x' ? ROWS : COLS;
-    const g = new THREE.BufferGeometry();
-    const p: number[] = [], idx: number[] = [];
-    for (let i = 0; i < n; i++) {
-      const r = ax === 'x' ? i : sign > 0 ? ROWS - 1 : 0;
-      const c = ax === 'x' ? (sign > 0 ? COLS - 1 : 0) : i;
-      const x = -HALF_X + c * CELL, z = -HALF_Z + r * CELL, y = elev[r * COLS + c] - E0;
-      p.push(x, y, z, x, y - 25, z);
-      if (i < n - 1) { const a = i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
-    }
-    g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
-    g.setIndex(idx); g.computeVertexNormals();
-    const m = new THREE.Mesh(g, skirtMat); m.material.side = THREE.DoubleSide; scene.add(m);
-  };
-  mk('x', 1); mk('x', -1); mk('z', 1); mk('z', -1);
-}
+qTerrain = await QuadtreeTerrain.load(import.meta.env.BASE_URL, regolith.map);
+E0 = qTerrain.E0;
+HALF_X = qTerrain.rootSize / 2;
+HALF_Z = qTerrain.rootSize / 2;
+scene.add(qTerrain.group);
+qTerrain.updateLOD(0, 0);
 
 let overlayOn = false;
 function applyOverlay() {
-  const col = geo.attributes.color as THREE.BufferAttribute;
-  for (let i = 0; i < col.count; i++) {
-    let r = baseColors[i * 3], g = baseColors[i * 3 + 1], b = baseColors[i * 3 + 2];
-    if (overlayOn) {
-      const s = vslope[i];
-      if (s > NOGO) { r = r * 0.35 + 0.85; g = g * 0.3 + 0.05; b = b * 0.3 + 0.05; }
-      else if (s > CAUTION) { r = r * 0.45 + 0.6; g = g * 0.45 + 0.42; b = b * 0.4; }
-      else { r = r * 0.55; g = g * 0.55 + 0.38; b = b * 0.55 + 0.05; }
-    }
-    col.setXYZ(i, r, g, b);
-  }
-  col.needsUpdate = true;
+  qTerrain.setOverlay(overlayOn);
   const btn = document.getElementById('bOverlay')!;
   btn.textContent = 'GO / NO-GO: ' + (overlayOn ? 'ON' : 'OFF');
   btn.classList.toggle('on', overlayOn);
@@ -315,18 +216,59 @@ function makeRockTexture() {
   t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = MAXANISO;
   return t;
 }
-const rockList: number[] = []; // v5 HUD: x, z, size(m) of real rock instances
+const rockList: number[] = []; // [x, z, dia, heightAboveGround] per rock (4 floats)
+const rockTags: RockSourceTag[] = []; // parallel tag: 'orbital-mapped' | 'statistical' | 'challenge'
 const rockMeshes: THREE.InstancedMesh[] = [];
+let orbitalCount = 0, statisticalCount = 0, challengeCount = 0;
+let baseRockCount = 0; // index boundary before dynamic challenge rocks
+const rockTexShared = makeRockTexture();
+const rockGeoSet = [makeLunarRock(11, 3, 1.0, 2), makeLunarRock(23, 3, 0.8, 3), makeLunarRock(37, 3, 1.2, 1), makeLunarRock(51, 2, 0.9, 2)];
+const statRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, vertexColors: true, roughness: 0.95, metalness: 0.0, color: 0xffffff });
+const orbitalRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, vertexColors: true, roughness: 0.90, metalness: 0.05, color: 0x9cd4e6 });
+const challengeRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, vertexColors: true, roughness: 0.92, metalness: 0.04, color: 0xf092cc });
+let challengeRockMesh: THREE.InstancedMesh | null = null;
+let challengeField: ChallengeField = generateChallengeField(42, 0, 0, 120, false);
+let challengeOn = false;
+let challengeSeed = 42;
+
 {
+  const m = new THREE.Matrix4(), p = new THREE.Vector3(), q = new THREE.Quaternion(), e = new THREE.Euler(), sc = new THREE.Vector3();
+  // (A) REAL ORBITAL-MAPPED BOULDERS from 3 m LROC NAC DTM (NOBILE04 + NOBILE01)
+  try {
+    const orbData: OrbitalBoulderFile = await (await fetch(import.meta.env.BASE_URL + 'orbital_boulders.json')).json();
+    const orbMesh = new THREE.InstancedMesh(rockGeoSet[2], orbitalRockMat, orbData.boulders.length);
+    orbMesh.frustumCulled = false;
+    let nOrb = 0;
+    for (let i = 0; i < orbData.boulders.length; i++) {
+      const [bx, bz, dia, prom] = orbData.boulders[i];
+      if (Math.hypot(bx, bz) < 12) continue;
+      const sx = dia * 0.52;
+      const sy = Math.max(0.45, prom * 0.95);
+      p.set(bx, heightAt(bx, bz) + sy * 0.22, bz);
+      e.set(0.08 * Math.sin(i), (i * 2.39996) % (Math.PI * 2), 0.08 * Math.cos(i));
+      q.setFromEuler(e);
+      sc.set(sx, sy, sx * (0.85 + 0.3 * ((i % 7) / 6)));
+      m.compose(p, q, sc);
+      orbMesh.setMatrixAt(nOrb++, m);
+      rockList.push(bx, bz, dia, sy);
+      rockTags.push('orbital-mapped');
+    }
+    orbMesh.count = nOrb;
+    orbitalCount = nOrb;
+    scene.add(orbMesh);
+    rockMeshes.push(orbMesh);
+  } catch (err) {
+    console.warn('orbital_boulders.json failed to load', err);
+  }
+
+  // (B) SUB-RESOLUTION STATISTICAL ROCKS (0.15-2.0 m lunar highland power-law SFD around Moon Base patch)
   let seed = 777;
   const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
-    const rockMat = new THREE.MeshStandardMaterial({ map: makeRockTexture(), vertexColors: true, roughness: 0.95, metalness: 0.0, color: 0xffffff });
-  const variants = [makeLunarRock(11, 3, 1.0, 2), makeLunarRock(23, 3, 0.8, 3), makeLunarRock(37, 3, 1.2, 1), makeLunarRock(51, 2, 0.9, 2)];
-  const counts = [120, 110, 100, 260];
-  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), sc = new THREE.Vector3(), p = new THREE.Vector3();
-  variants.forEach((g, vi) => {
+  const statPatch = 220; // ±220 m around Moon Base (never presented as orbital-mapped)
+  const counts = [140, 120, 110, 260];
+  rockGeoSet.forEach((g, vi) => {
     const cobble = vi === 3;
-    const mesh = new THREE.InstancedMesh(g, rockMat, counts[vi]);
+    const mesh = new THREE.InstancedMesh(g, statRockMat, counts[vi]);
     let n = 0, tries = 0;
     while (n < counts[vi] && tries < 20000) {
       tries++;
@@ -334,20 +276,24 @@ const rockMeshes: THREE.InstancedMesh[] = [];
       if (cobble && rnd() < 0.55) {
         const a = rnd() * Math.PI * 2, d = 3 + Math.sqrt(rnd()) * 40;
         x = Math.cos(a) * d; z = Math.sin(a) * d;
-      } else { x = (rnd() * 2 - 1) * (HALF_X - 2); z = (rnd() * 2 - 1) * (HALF_Z - 2); }
-      if (Math.hypot(x, z) < (cobble ? 2.5 : 6)) continue;
+      } else { x = (rnd() * 2 - 1) * statPatch; z = (rnd() * 2 - 1) * statPatch; }
+      if (Math.hypot(x, z) < (cobble ? 2.5 : 8)) continue;
+      if (Math.hypot(x - 10, z - 100) < 28) continue;
       const s = cobble ? 0.06 + Math.pow(rnd(), 2) * 0.16 : 0.28 + Math.pow(rnd(), 2.2) * 0.95;
       const sy = s * (0.65 + rnd() * 0.35);
-      p.set(x, heightAt(x, z) + sy * 0.22, z); // sunk ~25% (geometry half-height ~0.75)
+      p.set(x, heightAt(x, z) + sy * 0.22, z);
       e.set((rnd() - 0.5) * 0.5, rnd() * Math.PI * 2, (rnd() - 0.5) * 0.5); q.setFromEuler(e);
       sc.set(s * (0.85 + rnd() * 0.4), sy, s * (0.85 + rnd() * 0.4));
       m.compose(p, q, sc); mesh.setMatrixAt(n++, m);
-      rockList.push(x, z, s * 1.5, 0.97 * sy); // v6: 4th = rock top height above local ground
+      rockList.push(x, z, s * 1.5, 0.97 * sy);
+      rockTags.push('statistical');
     }
     mesh.count = n;
+    statisticalCount += n;
     scene.add(mesh);
     rockMeshes.push(mesh);
   });
+  baseRockCount = rockTags.length;
 }
 
 // ---------- sky: stars, sun, earth ----------
@@ -356,7 +302,7 @@ const rockMeshes: THREE.InstancedMesh[] = [];
   const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
   const pts: number[] = [];
   for (let i = 0; i < 1400; i++) {
-    const u = rnd() * 2 - 1, th = rnd() * Math.PI * 2, rr = Math.sqrt(1 - u * u), R = 3000;
+    const u = rnd() * 2 - 1, th = rnd() * Math.PI * 2, rr = Math.sqrt(1 - u * u), R = 65000;
     if (u < -0.05) continue;
     pts.push(R * rr * Math.cos(th), R * u, R * rr * Math.sin(th));
   }
@@ -381,8 +327,8 @@ const sunDir = new THREE.Vector3(Math.sin(sunAz) * Math.cos(sunEl), Math.sin(sun
       ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
     }), depthWrite: false,
   }));
-  sun.position.copy(sunDir).multiplyScalar(2800);
-  sun.scale.setScalar(260);
+  sun.position.copy(sunDir).multiplyScalar(55000);
+  sun.scale.setScalar(5100);
   sun.name = 'sun'; scene.add(sun);
 }
 {
@@ -406,8 +352,8 @@ const sunDir = new THREE.Vector3(Math.sin(sunAz) * Math.cos(sunEl), Math.sin(sun
       ctx.fillStyle = rim; ctx.fillRect(0, 0, S, S);
     }), depthWrite: false,
   }));
-  earth.position.copy(earthDir).multiplyScalar(2800);
-  earth.scale.setScalar(150);
+  earth.position.copy(earthDir).multiplyScalar(58000);
+  earth.scale.setScalar(3100);
   earth.name = 'earth'; scene.add(earth);
 }
 
@@ -528,7 +474,8 @@ function applyView() {
   if (viewIdx === 0) { cameraRig.position.set(0, 1.32, 0.62); lookYaw = 0; lookPitch = -0.12; }
   else if (viewIdx === 1) { cameraRig.position.set(0, 2.35, -0.62); lookYaw = 0; lookPitch = -0.12; }
   else if (viewIdx === 2) { cameraRig.position.set(0, 2.4, 5.4); lookYaw = 0; lookPitch = -0.16; }
-  else { cameraRig.position.set(-2.35, 0.72, -0.25); lookYaw = -Math.PI / 2; lookPitch = -0.14; } // wheel close-up
+  else if (viewIdx === 3) { cameraRig.position.set(-2.35, 0.72, -0.25); lookYaw = -Math.PI / 2; lookPitch = -0.14; } // wheel close-up
+  else { cameraRig.position.set(0, 3800, 6200); lookYaw = 0; lookPitch = -0.52; } // Mesa Overview (full 60 km Mons Mouton)
   document.getElementById('bView')!.textContent = 'View: ' + VIEWS[viewIdx] + ' [C]';
 }
 applyView();
@@ -1131,36 +1078,42 @@ function updateBaseTrackers() {
 
 const GRID = 10;
 const gridMap = new Map<number, number[]>();
-const gkey = (gx: number, gz: number) => (gx + 512) * 4096 + (gz + 512);
-{
+const gkey = (gx: number, gz: number) => (gx + 16384) * 65536 + (gz + 16384);
+function rebuildRockGrid() {
+  gridMap.clear();
   for (let i = 0; i < rockList.length; i += 4) {
     const k = gkey(Math.floor(rockList[i] / GRID), Math.floor(rockList[i + 1] / GRID));
     let a = gridMap.get(k); if (!a) { a = []; gridMap.set(k, a); }
     a.push(i / 4);
   }
 }
-// hazard samples from terrain.json slope field: NO-GO cells (>15 deg), subsampled every 2nd cell (6 m)
+rebuildRockGrid();
+
+// Sample NO-GO slope cells (>15 deg) in ±600 m around Moon Base (plus dynamic local sampling when driving far)
 const hazX: number[] = [], hazZ: number[] = [], hazS: number[] = [], hazRim: boolean[] = [];
 const hazGrid = new Map<number, number[]>();
-{
-  for (let r = 0; r < ROWS; r += 2) for (let c = 0; c < COLS; c += 2) {
-    const sl = slope[r * COLS + c];
-    if (sl <= NOGO) continue;
-    const x = -HALF_X + c * CELL, z = -HALF_Z + r * CELL;
-    // crater rim heuristic: a NO-GO cell whose neighbourhood drops well below it (rim crest above a bowl)
-    let lo = Infinity;
-    for (let dr = -4; dr <= 4; dr += 2) for (let dc = -4; dc <= 4; dc += 2) {
-      const rr = r + dr, cc = c + dc;
-      if (rr < 0 || cc < 0 || rr >= ROWS || cc >= COLS) continue;
-      lo = Math.min(lo, elev[rr * COLS + cc]);
+function rebuildHazardsAround(cx: number, cz: number) {
+  hazX.length = 0; hazZ.length = 0; hazS.length = 0; hazRim.length = 0; hazGrid.clear();
+  const R = 300, step = 8;
+  for (let z = cz - R; z <= cz + R; z += step) {
+    for (let x = cx - R; x <= cx + R; x += step) {
+      const sl = slopeAt(x, z);
+      if (sl <= NOGO) continue;
+      const h0 = heightAt(x, z);
+      let lo = h0;
+      for (let dz = -16; dz <= 16; dz += 8) for (let dx = -16; dx <= 16; dx += 8) {
+        lo = Math.min(lo, heightAt(x + dx, z + dz));
+      }
+      const idx = hazX.length;
+      hazX.push(x); hazZ.push(z); hazS.push(sl); hazRim.push(h0 - lo > 2.0);
+      const k = gkey(Math.floor(x / GRID), Math.floor(z / GRID));
+      let a = hazGrid.get(k); if (!a) { a = []; hazGrid.set(k, a); }
+      a.push(idx);
     }
-    const i = hazX.length;
-    hazX.push(x); hazZ.push(z); hazS.push(sl); hazRim.push(elev[r * COLS + c] - lo > 2.5);
-    const k = gkey(Math.floor(x / GRID), Math.floor(z / GRID));
-    let a = hazGrid.get(k); if (!a) { a = []; hazGrid.set(k, a); }
-    a.push(i);
   }
 }
+rebuildHazardsAround(0, 0);
+let lastHazX = 0, lastHazZ = 0;
 const qRock = { i: -1, d: Infinity, ahead: false };
 function nearestRock(aheadOnly: boolean, maxR: number) {
   qRock.i = -1; qRock.d = Infinity;
@@ -1196,7 +1149,7 @@ function bearingTo(x: number, z: number) { // absolute compass bearing, deg
   return ((THREE.MathUtils.radToDeg(Math.atan2(x - rx, -(z - rz))) % 360) + 360) % 360;
 }
 function boundaryDist() {
-  return Math.min(HALF_X - Math.abs(rx), HALF_Z - Math.abs(rz));
+  return Math.max(0, Math.min(rx - qTerrain.rootMinX, (qTerrain.rootMinX + qTerrain.rootSize) - rx, rz - qTerrain.rootMinZ, (qTerrain.rootMinZ + qTerrain.rootSize) - rz));
 }
 
 // label pool (billboards in world, positioned on real entities)
@@ -1390,13 +1343,16 @@ function updateLabels() {
     for (let j = 0; j < a.length; j++) cand.push(a[j]);
   }
   cand.sort((a, b) => Math.hypot(rockList[a * 4] - rx, rockList[a * 4 + 1] - rz) - Math.hypot(rockList[b * 4] - rx, rockList[b * 4 + 1] - rz));
-  for (let j = 0; j < cand.length && n < 2; j++) {
+  for (let j = 0; j < cand.length && n < 4; j++) {
     const i = cand[j], x = rockList[i * 4], z = rockList[i * 4 + 1], size = rockList[i * 4 + 2];
+    const tag = rockTags[i] ?? 'statistical';
     const d = Math.hypot(x - rx, z - rz);
-    if (d > 60 || size < 0.35) continue;
+    if (d > (tag === 'orbital-mapped' ? 120 : 60) || size < 0.35) continue;
     const y = heightAt(x, z) + size * 0.6 + 0.6;
     if (!inView(x, y, z)) continue;
-    setLabel(n++, 'ROCK ' + size.toFixed(1) + 'm · ' + d.toFixed(0) + 'm', x, y, z, d, GREEN, 1);
+    const lbl = tag === 'orbital-mapped' ? '[ORB-MAP] ' : tag === 'challenge' ? '[CHAL] ' : '[STAT] ';
+    const col = tag === 'orbital-mapped' ? CYAN : tag === 'challenge' ? '#ff7be5' : GREEN;
+    setLabel(n++, lbl + size.toFixed(1) + 'm · ' + d.toFixed(0) + 'm', x, y, z, d, col, 1);
   }
   void fx; void fz;
   nearestHaz(150);
@@ -1458,8 +1414,20 @@ function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: n
     if (shape === 0) { ctx.beginPath(); ctx.arc(px, py, sz, 0, Math.PI * 2); ctx.fill(); }
     else { ctx.fillRect(px - sz, py - sz, sz * 2, sz * 2); }
   };
-  for (let i = 0; i < rockList.length; i += 4) if (rockList[i + 2] >= 0.3) plot(rockList[i], rockList[i + 1], 'rgba(111,240,255,0.9)', 2.2, 0);
+  for (let i = 0; i < rockList.length; i += 4) {
+    if (rockList[i + 2] < 0.25) continue;
+    const tag = rockTags[i / 4] ?? 'statistical';
+    if (tag === 'orbital-mapped') plot(rockList[i], rockList[i + 1], '#5ceeff', 3.4, 1);
+    else if (tag === 'challenge') plot(rockList[i], rockList[i + 1], '#ff66d9', 3.0, 0);
+    else plot(rockList[i], rockList[i + 1], 'rgba(142,255,176,0.85)', 2.0, 0);
+  }
   for (let i = 0; i < hazX.length; i++) plot(hazX[i], hazZ[i], 'rgba(255,90,90,0.55)', 1.6, 1);
+  if (startPinPos) plot(startPinPos.x, startPinPos.z, '#5dff9a', 5.0, 0);
+  if (goalPinPos) plot(goalPinPos.x, goalPinPos.z, '#ffe45c', 5.5, 1);
+  ctx.font = 'bold 20px "Courier New", monospace';
+  ctx.fillStyle = '#5ceeff'; ctx.fillText('■ORB', cx - rad + 4, cy + rad + 22);
+  ctx.fillStyle = '#8effb0'; ctx.fillText('●STAT', cx - 32, cy + rad + 22);
+  ctx.fillStyle = '#ff66d9'; ctx.fillText('●CHAL', cx + 52, cy + rad + 22);
   // v7 base structures: blips with short tags (within 100 m ring; farther ones clamped to rim)
   const radarTags: { x0: number; y0: number; x1: number; y1: number }[] = [];
   for (const b of baseItems) {
@@ -1562,7 +1530,11 @@ function drawHUD(fps: number) {
   let banner: string, bcol = GREEN;
   const spd = Math.abs(curSpeed);
   const tel = latestTel;
-  if (rockBlocked) { banner = 'BLOCKED · ROCK ' + rockBlockSize.toFixed(1) + 'm'; bcol = RED; }
+  if (autoNav.active && lastAutoRes) {
+    banner = 'AUTONAV [' + lastAutoRes.decision + '] · ' + lastAutoRes.reason;
+    bcol = lastAutoRes.decision === 'STOP' ? RED : lastAutoRes.decision === 'AROUND' ? AMBER : lastAutoRes.decision === 'OVER' ? CYAN : GREEN;
+  }
+  else if (rockBlocked) { banner = 'BLOCKED · ROCK ' + rockBlockSize.toFixed(1) + 'm'; bcol = RED; }
   else if (structBlocked) { banner = 'BLOCKED · ' + structName; bcol = RED; }
   else if (avoidOn && avoidStopped) { banner = 'AVOID · NO SAFE PATH'; bcol = RED; }
   else if (tel && tel.massCg.tipWarning) { banner = 'WARN · TIP MARGIN ' + tel.massCg.slopeMarginDeg.toFixed(1) + '°'; bcol = RED; }
@@ -1575,12 +1547,23 @@ function drawHUD(fps: number) {
     bcol = AMBER;
   }
   else if (blocked) { banner = 'HOLD — NO-GO SLOPE'; bcol = RED; }
+  else if (autoNav.active && lastAutoRes) {
+    banner = 'AUTONAV [' + lastAutoRes.decision + '] · ' + lastAutoRes.reason;
+    bcol = lastAutoRes.decision === 'STOP' ? RED : lastAutoRes.decision === 'AROUND' ? AMBER : lastAutoRes.decision === 'OVER' ? CYAN : GREEN;
+  }
   else if (spd < 0.03) banner = (tel ? SWERVE_MODE_LABELS[tel.swerveMode] : 'ENG SIM') + ' · READY';
   else banner = (tel ? SWERVE_MODE_LABELS[tel.swerveMode] : 'DRIVE') + ' · ' + spd.toFixed(2) + ' m/s';
-  hudText(ctx, banner, cx, 236, 'bold 38px "Courier New", monospace', bcol, 'center');
+  hudText(ctx, banner, cx, 236, 'bold 36px "Courier New", monospace', bcol, 'center');
   hudText(ctx, status + ' ' + s.toFixed(1) + '°', cx - 640, 236, 'bold 36px "Courier New", monospace', col, 'center');
-  hudText(ctx, 'v8 · ENG SIM · ' + HUD_MODES[hudMode], cx + 660, 236, 'bold 36px "Courier New", monospace', '#ffe45c', 'center');
-  if (hudMode === 0) hudText(ctx, 'NASA STANDOFF 1–2 km (compressed for sim)', cx, 282, 'bold 30px "Courier New", monospace', 'rgba(200,230,255,0.95)', 'center');
+  hudText(ctx, 'v9 · ENG SIM · ' + HUD_MODES[hudMode], cx + 660, 236, 'bold 36px "Courier New", monospace', '#ffe45c', 'center');
+  if (hudMode === 0) {
+    const srcInf = qTerrain.sourceAt(rx, rz);
+    const srcLbl = srcInf.source.replace('_', ' ').toUpperCase() + ' (LOD ' + srcInf.lod + ', ' + srcInf.resolutionM.toFixed(0) + 'm)';
+    const subLine = autoNav.active && lastAutoRes
+      ? 'LL4 STEREO: ' + lastAutoRes.detections.length + ' det · GOAL ' + lastAutoRes.goalDistM.toFixed(1) + 'm · ' + srcLbl
+      : 'MONS MOUTON 1,857 km² · ' + srcLbl + ' · ' + qTerrain.getActiveTileCount() + ' tiles · CHAL ' + (challengeOn ? 'ON(#' + challengeSeed + ')' : 'OFF');
+    hudText(ctx, subLine, cx, 282, 'bold 28px "Courier New", monospace', 'rgba(200,230,255,0.95)', 'center');
+  }
 
   if (hudMode === 0) {
     // LEFT column (upper-left edge): CG, Tip-Over Stability, Slope Capability & Hazards
@@ -1594,8 +1577,11 @@ function drawHUD(fps: number) {
       L.push(['TIP MARGIN · MAX CLIMB', '+' + mc.slopeMarginDeg.toFixed(1) + '° · ' + tel.slopeCap.maxClimbableSlopeDeg.toFixed(1) + '°', mc.tipWarning ? RED : (s > tel.slopeCap.maxClimbableSlopeDeg ? AMBER : '#eafff2')]);
       L.push(['ROCKER L/R · BOGIE L/R', tel.rockerLDeg.toFixed(1) + '/' + tel.rockerRDeg.toFixed(1) + '° · ' + tel.bogieLDeg.toFixed(1) + '/' + tel.bogieRDeg.toFixed(1) + '°', CYAN]);
     }
-    if (qRock.i >= 0) L.push(['ROCK AHEAD', rockList[qRock.i * 4 + 2].toFixed(1) + 'm · ' + qRock.d.toFixed(0) + 'm', '#eafff2']);
-    else L.push(['ROCK AHEAD', 'CLEAR', '#eafff2']);
+    L.push(['ROCKS (ORB/STAT/CHAL)', orbitalCount + ' / ' + statisticalCount + ' / ' + challengeCount, CYAN]);
+    if (qRock.i >= 0) {
+      const rtag = rockTags[qRock.i] === 'orbital-mapped' ? 'ORB' : rockTags[qRock.i] === 'challenge' ? 'CHAL' : 'STAT';
+      L.push(['ROCK AHEAD [' + rtag + ']', rockList[qRock.i * 4 + 2].toFixed(1) + 'm · ' + qRock.d.toFixed(0) + 'm', rtag === 'ORB' ? CYAN : rtag === 'CHAL' ? '#ff7be5' : '#eafff2']);
+    } else L.push(['ROCK AHEAD', 'CLEAR', '#eafff2']);
     if (qHaz.i >= 0) {
       const i = qHaz.i;
       L.push([hazRim[i] ? 'CRATER RIM' : 'NO-GO SLOPE', hazS[i].toFixed(0) + '° · ' + qHaz.d.toFixed(0) + 'm', qHaz.d < 30 ? RED : AMBER]);
@@ -1914,6 +1900,265 @@ function updateEngPanelStats(tel: RoverSimTelemetry) {
     `Rocker L/R: ${tel.rockerLDeg.toFixed(1)}°/${tel.rockerRDeg.toFixed(1)}° · Bogie: ${tel.bogieLDeg.toFixed(1)}°/${tel.bogieRDeg.toFixed(1)}°`;
 }
 
+// ---------- v9: Start/Goal pins (pure terrain: NO pre-planned route), short 5 m live local arc, Challenge Mode, AutoNav ----------
+const autoNav = new AutonomousNavigator();
+let lastAutoRes: NavOutput | null = null;
+function collectStereoObstacles(cx: number, cz: number): WorldObstacleInput[] {
+  const out: WorldObstacleInput[] = [];
+  const R = 3, gx0 = Math.floor(cx / GRID), gz0 = Math.floor(cz / GRID);
+  for (let gx = gx0 - R; gx <= gx0 + R; gx++) for (let gz = gz0 - R; gz <= gz0 + R; gz++) {
+    const a = gridMap.get(gkey(gx, gz)); if (!a) continue;
+    for (let j = 0; j < a.length; j++) {
+      const i = a[j];
+      out.push({ x: rockList[i * 4], z: rockList[i * 4 + 1], radiusM: rockList[i * 4 + 2] * 0.5, heightM: rockList[i * 4 + 3], tag: rockTags[i] ?? 'statistical' });
+    }
+  }
+  for (const b of baseItems) {
+    if (Math.hypot(b.x - cx, b.z - cz) < 35) out.push({ x: b.x, z: b.z, radiusM: b.r, heightM: b.h, tag: 'structure' });
+  }
+  return out;
+}
+let startPinPos: { x: number; z: number } | null = null;
+let goalPinPos: { x: number; z: number } | null = null;
+
+function makeBeaconPin(colorHex: number): THREE.Group {
+  const g = new THREE.Group();
+  const pole = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.08, 0.08, 4.5, 10),
+    new THREE.MeshBasicMaterial({ color: colorHex })
+  );
+  pole.position.y = 2.25;
+  const head = new THREE.Mesh(
+    new THREE.OctahedronGeometry(0.55, 0),
+    new THREE.MeshBasicMaterial({ color: colorHex })
+  );
+  head.position.y = 4.9;
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.8, 1.15, 24),
+    new THREE.MeshBasicMaterial({ color: colorHex, side: THREE.DoubleSide })
+  );
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.08;
+  g.add(pole, head, ring);
+  g.visible = false;
+  scene.add(g);
+  return g;
+}
+const startPinMesh = makeBeaconPin(0x5dff9a);
+const goalPinMesh = makeBeaconPin(0xffe45c);
+
+// Short live local planner steering arc (~5 m ahead ONLY while AutoNav drives; never a full pre-planned route)
+const localArcGeo = new THREE.BufferGeometry();
+localArcGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(8 * 3), 3));
+const localArcLine = new THREE.Line(localArcGeo, new THREE.LineBasicMaterial({ color: 0x5ceeff, linewidth: 2 }));
+localArcLine.visible = false;
+localArcLine.frustumCulled = false;
+scene.add(localArcLine);
+
+function updatePinMeshes() {
+  if (startPinPos) {
+    startPinMesh.position.set(startPinPos.x, heightAt(startPinPos.x, startPinPos.z), startPinPos.z);
+    startPinMesh.visible = true;
+  } else startPinMesh.visible = false;
+  if (goalPinPos) {
+    goalPinMesh.position.set(goalPinPos.x, heightAt(goalPinPos.x, goalPinPos.z), goalPinPos.z);
+    goalPinMesh.visible = true;
+  } else goalPinMesh.visible = false;
+}
+
+function setChallengeMode(on: boolean, seed = challengeSeed) {
+  challengeOn = on;
+  challengeSeed = seed;
+  // Truncate previous challenge rocks from rockList/rockTags
+  rockList.length = baseRockCount * 4;
+  rockTags.length = baseRockCount;
+  if (challengeRockMesh) {
+    scene.remove(challengeRockMesh);
+    challengeRockMesh.dispose();
+    challengeRockMesh = null;
+  }
+  challengeCount = 0;
+  challengeField = generateChallengeField(seed, rx, rz, 120, on);
+  if (on) {
+    qTerrain.heightModifier = (x, z) => challengeHeightDelta(challengeField, x, z);
+    const b = challengeField.boulders;
+    const mesh = new THREE.InstancedMesh(rockGeoSet[1], challengeRockMat, b.length);
+    mesh.frustumCulled = false;
+    const m = new THREE.Matrix4(), p = new THREE.Vector3(), q = new THREE.Quaternion(), e = new THREE.Euler(), sc = new THREE.Vector3();
+    for (let i = 0; i < b.length; i++) {
+      const r = b[i];
+      const sx = r.diameterM * 0.5;
+      p.set(r.x, heightAt(r.x, r.z) + r.heightM * 0.25, r.z);
+      e.set(0.12 * Math.sin(i), (i * 1.9) % (Math.PI * 2), 0.12 * Math.cos(i));
+      q.setFromEuler(e);
+      sc.set(sx, r.heightM, sx * 0.9);
+      m.compose(p, q, sc);
+      mesh.setMatrixAt(i, m);
+      rockList.push(r.x, r.z, r.diameterM, r.heightM);
+      rockTags.push('challenge');
+    }
+    mesh.count = b.length;
+    challengeCount = b.length;
+    challengeRockMesh = mesh;
+    scene.add(mesh);
+  } else {
+    qTerrain.heightModifier = null;
+  }
+  qTerrain.rebuildActiveMeshes();
+  rebuildRockGrid();
+  rebuildHazardsAround(rx, rz);
+  const b1 = document.getElementById('bChallenge')!;
+  const b2 = document.getElementById('bChalToggle')!;
+  const lbl = on ? 'Challenge: ON (#' + seed + ')' : 'Challenge: OFF';
+  b1.textContent = lbl; b2.textContent = lbl;
+  b1.classList.toggle('chalOn', on); b2.classList.toggle('chalOn', on);
+  (document.getElementById('inSeed') as HTMLInputElement).value = String(seed);
+}
+
+function updateNavLogUI(log: AutoNavRunLog | null) {
+  const box = document.getElementById('navLogBox');
+  if (!box) return;
+  if (!log) {
+    box.innerHTML = 'AutoNav: IDLE (manual drive)';
+    return;
+  }
+  const stCol = log.status === 'SUCCESS' ? '#5dff9a' : log.status === 'RUNNING' ? '#5ceeff' : '#ff6b6b';
+  box.innerHTML =
+    '<b style="color:' + stCol + '">RUN: ' + log.status + '</b>' + (log.failReason ? ' (' + log.failReason + ')' : '') + '<br/>' +
+    'Dist: ' + log.distanceM.toFixed(1) + 'm · Time: ' + log.elapsedS.toFixed(1) + 's<br/>' +
+    'OVER: <b>' + log.overDecisions + '</b> · AROUND: <b>' + log.aroundDecisions + '</b> · STOP: <b>' + log.stopDecisions + '</b><br/>' +
+    'Near-Miss: ' + log.nearMisses + ' · MaxSlip: ' + log.maxSlipPct.toFixed(0) + '% · TipExc: <b style="color:' + (log.tipMarginExceeded ? '#ff6b6b' : '#5dff9a') + '">' + (log.tipMarginExceeded ? 'YES' : 'NO') + '</b>';
+}
+
+function startAutonomousRun(sx: number, sz: number, gx: number, gz: number) {
+  startPinPos = { x: sx, z: sz };
+  goalPinPos = { x: gx, z: gz };
+  qTerrain.updateLOD(sx, sz);
+  const initYaw = Math.atan2(-(gx - sx), -(gz - sz));
+  if (!sim.mitigation.tractionControl) {
+    sim.setMitigation({ tractionControl: true });
+    const btc = document.getElementById('bTC');
+    if (btc) { btc.textContent = 'Traction Ctrl: ON'; btc.classList.add('on'); }
+  }
+  sim.resetPose(sx, sz, initYaw);
+  latestTel = sim.getTelemetry();
+  syncRoverGroupFromSim(latestTel);
+  updatePinMeshes();
+  autoNav.setStart(sx, sz);
+  autoNav.setGoal(gx, gz);
+  autoNav.startRun(challengeOn ? challengeSeed : null);
+  lastAutoRes = null;
+  updateNavLogUI(autoNav.log);
+}
+
+// Mesa Overview Map modal (click to place START and GOAL pins on the 64x64 km mesa)
+{
+  const modal = document.getElementById('mapModal')!;
+  const cv = document.getElementById('mapCanvas') as HTMLCanvasElement;
+  const ctx = cv.getContext('2d')!;
+  const info = document.getElementById('mapInfo')!;
+  const mapImg = new Image();
+  let mapReady = false;
+  mapImg.onload = () => { mapReady = true; drawMesaMap(); };
+  fetch(import.meta.env.BASE_URL + 'mesa_overview.png').then(async (r) => {
+    const buf = await r.arrayBuffer();
+    const u8 = new Uint8Array(buf);
+    // PNG magic is 0x89 0x50 0x4E 0x47; if ASCII base64 text (from GitHub text API), load as data URL
+    if (u8[0] === 0x89 && u8[1] === 0x50) {
+      mapImg.src = URL.createObjectURL(new Blob([buf], { type: 'image/png' }));
+    } else {
+      mapImg.src = 'data:image/png;base64,' + new TextDecoder().decode(u8).replace(/\s+/g, '');
+    }
+  }).catch(() => { mapImg.src = import.meta.env.BASE_URL + 'mesa_overview.png'; });
+
+  const worldToPx = (wx: number, wz: number): [number, number] => {
+    const u = (wx - qTerrain.rootMinX) / qTerrain.rootSize;
+    const v = (wz - qTerrain.rootMinZ) / qTerrain.rootSize;
+    return [u * cv.width, v * cv.height];
+  };
+  const pxToWorld = (px: number, py: number): [number, number] => {
+    return [qTerrain.rootMinX + (px / cv.width) * qTerrain.rootSize, qTerrain.rootMinZ + (py / cv.height) * qTerrain.rootSize];
+  };
+
+  function drawMesaMap() {
+    ctx.fillStyle = '#070b12';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    if (mapReady) ctx.drawImage(mapImg, 0, 0, cv.width, cv.height);
+    // Moon Base marker at (0, 0)
+    const [bx, by] = worldToPx(0, 0);
+    ctx.strokeStyle = '#5ceeff'; ctx.lineWidth = 2;
+    ctx.strokeRect(bx - 5, by - 5, 10, 10);
+    // Rover marker
+    const [rxp, ryp] = worldToPx(rx, rz);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(rxp, ryp, 4, 0, Math.PI * 2); ctx.fill();
+    // START & GOAL pins ONLY (never draw a pre-planned route line!)
+    if (startPinPos) {
+      const [sx, sy] = worldToPx(startPinPos.x, startPinPos.z);
+      ctx.fillStyle = '#5dff9a';
+      ctx.beginPath(); ctx.arc(sx, sy, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.font = 'bold 14px monospace'; ctx.fillText('START', sx + 9, sy + 5);
+    }
+    if (goalPinPos) {
+      const [gx, gy] = worldToPx(goalPinPos.x, goalPinPos.z);
+      ctx.fillStyle = '#ffe45c';
+      ctx.beginPath(); ctx.arc(gx, gy, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.font = 'bold 14px monospace'; ctx.fillText('GOAL', gx + 9, gy + 5);
+    }
+    info.textContent =
+      (startPinPos ? 'START (' + startPinPos.x.toFixed(0) + ', ' + startPinPos.z.toFixed(0) + ')m ' : 'START: — ') +
+      (goalPinPos ? '· GOAL (' + goalPinPos.x.toFixed(0) + ', ' + goalPinPos.z.toFixed(0) + ')m' : '· GOAL: —');
+  }
+  (window as unknown as { __drawMesaMap?: () => void }).__drawMesaMap = drawMesaMap;
+
+  let nextPin: 'start' | 'goal' = 'start';
+  cv.onclick = (ev) => {
+    const rect = cv.getBoundingClientRect();
+    const px = ((ev.clientX - rect.left) / rect.width) * cv.width;
+    const py = ((ev.clientY - rect.top) / rect.height) * cv.height;
+    const [wx, wz] = pxToWorld(px, py);
+    if (nextPin === 'start') { startPinPos = { x: wx, z: wz }; nextPin = 'goal'; }
+    else { goalPinPos = { x: wx, z: wz }; nextPin = 'start'; }
+    updatePinMeshes();
+    drawMesaMap();
+  };
+  const toggleMap = () => {
+    const show = modal.style.display !== 'block';
+    modal.style.display = show ? 'block' : 'none';
+    if (show) drawMesaMap();
+  };
+  document.getElementById('bMap')!.onclick = toggleMap;
+  document.getElementById('bOpenMap2')!.onclick = toggleMap;
+  document.getElementById('bCloseMap')!.onclick = () => { modal.style.display = 'none'; };
+  document.getElementById('bPickNear')!.onclick = () => {
+    startPinPos = { x: rx, z: rz };
+    goalPinPos = { x: rx - Math.sin(heading) * 60, z: rz - Math.cos(heading) * 60 };
+    updatePinMeshes(); drawMesaMap();
+  };
+  document.getElementById('bStartAuto')!.onclick = () => {
+    if (!startPinPos) startPinPos = { x: rx, z: rz };
+    if (!goalPinPos) goalPinPos = { x: startPinPos.x, z: startPinPos.z - 60 };
+    startAutonomousRun(startPinPos.x, startPinPos.z, goalPinPos.x, goalPinPos.z);
+    modal.style.display = 'none';
+  };
+  document.getElementById('bStopAuto')!.onclick = () => { autoNav.stopRun(); localArcLine.visible = false; updateNavLogUI(autoNav.log); };
+  document.getElementById('bStopAuto2')!.onclick = () => { autoNav.stopRun(); localArcLine.visible = false; updateNavLogUI(autoNav.log); };
+  document.getElementById('bQuickAuto')!.onclick = () => {
+    startAutonomousRun(rx, rz, rx - Math.sin(heading) * 60, rz - Math.cos(heading) * 60);
+  };
+  document.getElementById('bClearPins')!.onclick = () => {
+    startPinPos = null; goalPinPos = null; nextPin = 'start';
+    autoNav.stopRun('CLEARED'); localArcLine.visible = false;
+    updatePinMeshes(); drawMesaMap(); updateNavLogUI(null);
+  };
+  document.getElementById('bChallenge')!.onclick = () => setChallengeMode(!challengeOn, Number((document.getElementById('inSeed') as HTMLInputElement).value) || 42);
+  document.getElementById('bChalToggle')!.onclick = () => setChallengeMode(!challengeOn, Number((document.getElementById('inSeed') as HTMLInputElement).value) || 42);
+  (document.getElementById('inSeed') as HTMLInputElement).onchange = () => {
+    if (challengeOn) setChallengeMode(true, Number((document.getElementById('inSeed') as HTMLInputElement).value) || 42);
+  };
+  window.addEventListener('keydown', (e) => { if (e.key.toLowerCase() === 'g') toggleMap(); });
+}
+
 // ---------- loop ----------
 let curSpeed = 0;
 const clock = new THREE.Clock();
@@ -1935,6 +2180,11 @@ function syncRoverGroupFromSim(tel: RoverSimTelemetry) {
   rover.position.set(rx, groundY, rz);
   rover.rotation.set(0, heading, 0);
   roverVisuals.syncFromSim(sim);
+  qTerrain.updateLOD(rx, rz);
+  if (Math.hypot(rx - lastHazX, rz - lastHazZ) > 120) {
+    lastHazX = rx; lastHazZ = rz;
+    rebuildHazardsAround(rx, rz);
+  }
 }
 
 renderer.setAnimationLoop(() => {
@@ -1959,6 +2209,43 @@ renderer.setAnimationLoop(() => {
   let vxCmd = vxIn * maxSpd;
   let vyCmd = vyIn * maxSpd;
   let omegaCmd = omegaIn * 0.9;
+
+  // Manual input cancels AutoNav cleanly
+  if (autoNav.active && (Math.abs(vxIn) > 0.1 || Math.abs(vyIn) > 0.1 || Math.abs(omegaIn) > 0.1)) {
+    autoNav.stopRun('MANUAL OVERRIDE');
+    localArcLine.visible = false;
+    updateNavLogUI(autoNav.log);
+  }
+  if (autoNav.active) {
+    const dets = senseLimelight4Stereo(rx, rz, heading, collectStereoObstacles(rx, rz));
+    const res = autoNav.step(
+      dt, rx, rz, heading, curSpeed,
+      latestTel ? latestTel.maxSlipPct : 0,
+      latestTel ? latestTel.massCg.slopeMarginDeg : 30,
+      dets, slopeAt
+    );
+    lastAutoRes = res;
+    vxCmd = res.vxCmd;
+    vyCmd = res.vyCmd;
+    omegaCmd = res.omegaCmd;
+    if (res.localArcWorld.length >= 2) {
+      const posAttr = localArcGeo.attributes.position as THREE.BufferAttribute;
+      const nPts = Math.min(res.localArcWorld.length, posAttr.count);
+      for (let i = 0; i < nPts; i++) {
+        const pt = res.localArcWorld[i];
+        posAttr.setXYZ(i, pt.x, heightAt(pt.x, pt.z) + 0.35, pt.z);
+      }
+      localArcGeo.setDrawRange(0, nPts);
+      posAttr.needsUpdate = true;
+      localArcLine.visible = true;
+    } else {
+      localArcLine.visible = false;
+    }
+    if (!autoNav.active) {
+      localArcLine.visible = false;
+      updateNavLogUI(autoNav.log);
+    }
+  }
 
   // Hazard-avoid integration
   if (avoidOn) {
@@ -2017,6 +2304,7 @@ renderer.setAnimationLoop(() => {
     hudTimer = 0;
     drawHUD(fpsAvg);
     updateEngPanelStats(tel);
+    if (autoNav.active) updateNavLogUI(autoNav.log);
   }
 
   placeHud();
@@ -2084,10 +2372,56 @@ document.getElementById('loading')!.style.display = 'none';
     return latestTel;
   },
   rocks: () => rockList.slice(),
+  setChallenge: (on: boolean, seed = 42) => { setChallengeMode(on, seed); drawHUD(fpsAvg); },
+  setStartGoal: (sx: number, sz: number, gx: number, gz: number) => {
+    startPinPos = { x: sx, z: sz }; goalPinPos = { x: gx, z: gz };
+    updatePinMeshes();
+    (window as unknown as { __drawMesaMap?: () => void }).__drawMesaMap?.();
+  },
+  startAutoNav: (sx: number, sz: number, gx: number, gz: number) => {
+    startAutonomousRun(sx, sz, gx, gz);
+    drawHUD(fpsAvg);
+  },
+  stepAutoNav: (frames: number) => {
+    for (let i = 0; i < frames && autoNav.active; i++) {
+      const dets = senseLimelight4Stereo(rx, rz, heading, collectStereoObstacles(rx, rz));
+      const res = autoNav.step(
+        1 / 60, rx, rz, heading, curSpeed,
+        latestTel ? latestTel.maxSlipPct : 0,
+        latestTel ? latestTel.massCg.slopeMarginDeg : 30,
+        dets, slopeAt
+      );
+      lastAutoRes = res;
+      latestTel = sim.step(1 / 60, res.vxCmd, res.vyCmd, res.omegaCmd);
+      syncRoverGroupFromSim(latestTel);
+      if (res.localArcWorld.length >= 2) {
+        const posAttr = localArcGeo.attributes.position as THREE.BufferAttribute;
+        const nPts = Math.min(res.localArcWorld.length, posAttr.count);
+        for (let k = 0; k < nPts; k++) posAttr.setXYZ(k, res.localArcWorld[k].x, heightAt(res.localArcWorld[k].x, res.localArcWorld[k].z) + 0.35, res.localArcWorld[k].z);
+        localArcGeo.setDrawRange(0, nPts); posAttr.needsUpdate = true; localArcLine.visible = true;
+      }
+    }
+    drawHUD(fpsAvg);
+    if (latestTel) updateEngPanelStats(latestTel);
+    updateNavLogUI(autoNav.log);
+    return { lastAutoRes, log: autoNav.log };
+  },
+  stopAutoNav: () => { autoNav.stopRun(); localArcLine.visible = false; updateNavLogUI(autoNav.log); drawHUD(fpsAvg); },
+  openMap: (on: boolean) => {
+    const modal = document.getElementById('mapModal')!;
+    modal.style.display = on ? 'block' : 'none';
+    if (on) (window as unknown as { __drawMesaMap?: () => void }).__drawMesaMap?.();
+  },
+  getRunLog: () => autoNav.log,
   state: () => ({
     rx, rz, heading, curSpeed, blocked, slope: slopeAt(rx, rz), overlayOn, viewIdx, speedIdx, fps: fpsAvg,
     hudMode, glbRoverLoaded, solarAzDeg, solarElDeg, solarCosLoss, solarClamped, avoidOn, avoidState,
     rockBlocked, calls: renderer.info.render.calls, tris: renderer.info.render.triangles,
     tel: latestTel, mitigation: sim.mitigation,
+    activeTiles: qTerrain.getActiveTileCount(),
+    terrainSource: qTerrain.sourceAt(rx, rz),
+    rockCounts: { orbital: orbitalCount, statistical: statisticalCount, challenge: challengeCount },
+    challengeOn, challengeSeed,
+    autoNavActive: autoNav.active, lastAutoRes, runLog: autoNav.log,
   }),
 };

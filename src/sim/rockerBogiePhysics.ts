@@ -466,7 +466,7 @@ export class RockerBogieSim {
       let slip = 0;
       let Fdrive = 0;
       if (Math.abs(vCmd) > 0.02) {
-        const denom = Math.max(Math.abs(vCmd), Math.abs(vFwd), 0.14);
+        const denom = Math.max(Math.abs(vCmd), Math.abs(vFwd), 0.35);
         slip = Math.max(-0.95, Math.min(0.95, (vCmd - vFwd) / denom));
         const terra = evaluateWheelTerramechanics(Fn, slip, this.mitigation, reg, softness);
         const Rroll = terra.compactionResistN + terra.bulldozingResistN;
@@ -496,11 +496,13 @@ export class RockerBogieSim {
       tel.spinRad = this.spinRad[i];
     }
 
-    // 4. Keep rover inside 300x300 m terrain patch (±144 m)
+    // 4. Keep rover inside 64x64 km Mons Mouton mesa quadtree (±31000 m around origin)
     const cx = this.chassis.position.x;
     const cz = this.chassis.position.z;
-    if (Math.abs(cx) > 144) this.chassis.force.x -= Math.sign(cx) * 900 * (Math.abs(cx) - 144);
-    if (Math.abs(cz) > 144) this.chassis.force.z -= Math.sign(cz) * 900 * (Math.abs(cz) - 144);
+    if (cx < -43000) this.chassis.force.x += 900 * (-43000 - cx);
+    if (cx > 21800) this.chassis.force.x -= 900 * (cx - 21800);
+    if (cz < -27800) this.chassis.force.z += 900 * (-27800 - cz);
+    if (cz > 37000) this.chassis.force.z -= 900 * (cz - 37000);
 
     if (this.swerveMode === 'CRAB' && driving) {
       // Active yaw-hold controller in Crab mode so body heading stays locked while translating
