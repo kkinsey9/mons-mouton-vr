@@ -1,5 +1,5 @@
-// Offline cache for 4th Rock Mons Mouton Rover Engineering Simulation (v10 — Orbital-Shadow Showcase)
-const CACHE = 'mmvr-v10';
+// Offline cache for 4th Rock Mons Mouton Rover Engineering Simulation (v11 — Immersive Lunar Ephemeris & Quest 2 VR)
+const CACHE = 'mmvr-v11';
 const PRECACHE = [
   './',
   './index.html',
