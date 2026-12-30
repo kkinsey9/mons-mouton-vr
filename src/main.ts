@@ -13,6 +13,12 @@ interface OrbitalShadowFile { coverage_valid_km2: number; coverage_illum_km2: nu
 interface DtmUnverifiedFile { total: number; boulders: [number, number, number, number][]; }
 import { generateChallengeField, challengeHeightDelta, ChallengeField } from './sim/challenge';
 import { AutonomousNavigator, NavOutput, AutoNavRunLog, RockSourceTag, senseLimelight4Stereo, WorldObstacleInput } from './sim/autonav';
+import { computeLunarEphemeris, DEFAULT_SUNLIT_EPOCH_MS, createPhasedEarthMesh, LunarSkyState } from './sim/lunarEphemeris';
+import { createHapkeUniforms, applyHapkeRegolithShader } from './sim/hapkeMaterial';
+import { createFarHorizonRing } from './sim/farHorizon';
+import { LunarWheelEffects, WheelSample } from './sim/wheelEffects';
+import { LunarRoverAudio } from './sim/lunarAudio';
+import { VRComfortVignette } from './sim/vrComfort';
 
 // ---------- v9 full-mesa quadtree terrain (1,857.25 km² Mons Mouton Summit Mesa) ----------
 const NOGO = 15;
@@ -37,12 +43,26 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.xr.enabled = true;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
+renderer.toneMappingExposure = 1.08;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000000);
-const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 85000);
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 165000);
+
+// v11: Real selenocentric Sun & Earth ephemeris + Hapke regolith shader uniforms
+let lunarEpochMs = DEFAULT_SUNLIT_EPOCH_MS;
+let skyState: LunarSkyState = computeLunarEphemeris(new Date(lunarEpochMs));
+const hapkeUniforms = createHapkeUniforms(skyState.sunDir);
+const wheelEffects = new LunarWheelEffects();
+scene.add(wheelEffects.group);
+const lunarAudio = new LunarRoverAudio();
+const vrComfort = new VRComfortVignette();
+scene.add(vrComfort.mesh);
+let xrFoveationActive = false;
+let xrFoveationLevel = 0;
 
 // ---------- procedural lunar regolith texture set (1024) ----------
 const TEX = 1024;
@@ -135,6 +155,11 @@ function makeRegolithSet() {
 
 const regolith = makeRegolithSet();
 qTerrain = await QuadtreeTerrain.load(import.meta.env.BASE_URL, regolith.map);
+for (const tm of qTerrain.getMaterials()) {
+  applyHapkeRegolithShader(tm, hapkeUniforms, { applyCurvature: true, tag: tm === qTerrain.getMaterials()[0] ? 'plain' : 'overlay' });
+}
+const farHorizonRing = createFarHorizonRing(qTerrain, regolith.map, hapkeUniforms);
+scene.add(farHorizonRing);
 E0 = qTerrain.E0;
 HALF_X = qTerrain.rootSize / 2;
 HALF_Z = qTerrain.rootSize / 2;
@@ -228,6 +253,10 @@ const statRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, normalM
 const orbitalShadowMat = new THREE.MeshStandardMaterial({ map: rockTexShared, normalMap: regolith.normalMap, normalScale: new THREE.Vector2(0.24, 0.24), vertexColors: true, roughness: 0.84, metalness: 0.08, color: 0x9ce8fa });
 const dtmUnverMat = new THREE.MeshStandardMaterial({ map: rockTexShared, normalMap: regolith.normalMap, normalScale: new THREE.Vector2(0.20, 0.20), vertexColors: true, roughness: 0.92, metalness: 0.03, color: 0xe6c896 });
 const challengeRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, normalMap: regolith.normalMap, normalScale: new THREE.Vector2(0.20, 0.20), vertexColors: true, roughness: 0.90, metalness: 0.05, color: 0xf490d0 });
+applyHapkeRegolithShader(statRockMat, hapkeUniforms, { applyCurvature: false, tag: 'rock_stat' });
+applyHapkeRegolithShader(orbitalShadowMat, hapkeUniforms, { applyCurvature: false, tag: 'rock_orb' });
+applyHapkeRegolithShader(dtmUnverMat, hapkeUniforms, { applyCurvature: false, tag: 'rock_dtm' });
+applyHapkeRegolithShader(challengeRockMat, hapkeUniforms, { applyCurvature: false, tag: 'rock_chal' });
 let challengeRockMesh: THREE.InstancedMesh | null = null;
 let challengeField: ChallengeField = generateChallengeField(42, 0, 0, 120, false);
 let challengeOn = false;
@@ -256,6 +285,8 @@ let challengeSeed = 42;
       rockTags.push('orbital-shadow');
     }
     shMesh.count = nSh;
+    shMesh.castShadow = false;
+    shMesh.receiveShadow = true;
     orbitalShadowCount = nSh;
     scene.add(shMesh);
     rockMeshes.push(shMesh);
@@ -284,6 +315,8 @@ let challengeSeed = 42;
       rockTags.push('dtm-unverified');
     }
     dtmMesh.count = nDtm;
+    dtmMesh.castShadow = false;
+    dtmMesh.receiveShadow = true;
     dtmUnverifiedCount = nDtm;
     scene.add(dtmMesh);
     rockMeshes.push(dtmMesh);
@@ -319,11 +352,46 @@ let challengeSeed = 42;
       rockTags.push('statistical');
     }
     mesh.count = n;
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
     statisticalCount += n;
     scene.add(mesh);
     rockMeshes.push(mesh);
   });
   baseRockCount = rockTags.length;
+}
+
+// v11 Quest 2 72 fps optimization: dedicated low-poly near-field rock shadow caster (<=48 rocks within 42 m = <=3,840 tris)
+const MAX_NEAR_SHADOW_ROCKS = 48;
+const nearShadowGeo = makeLunarRock(37, 1, 0.9, 2); // 80 tris per boulder
+const nearShadowMat = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
+const nearShadowRocks = new THREE.InstancedMesh(nearShadowGeo, nearShadowMat, MAX_NEAR_SHADOW_ROCKS);
+nearShadowRocks.castShadow = true;
+nearShadowRocks.receiveShadow = false;
+nearShadowRocks.frustumCulled = false;
+nearShadowRocks.count = 0;
+scene.add(nearShadowRocks);
+let lastShadowRockX = 1e9, lastShadowRockZ = 1e9;
+const _nsM = new THREE.Matrix4(), _nsP = new THREE.Vector3(), _nsQ = new THREE.Quaternion(), _nsS = new THREE.Vector3(), _nsE = new THREE.Euler();
+function updateNearRockShadows(cx: number, cz: number, force = false) {
+  if (!force && Math.hypot(cx - lastShadowRockX, cz - lastShadowRockZ) < 10) return;
+  lastShadowRockX = cx; lastShadowRockZ = cz;
+  let cnt = 0;
+  const total = rockList.length / 4;
+  for (let i = 0; i < total && cnt < MAX_NEAR_SHADOW_ROCKS; i++) {
+    const bx = rockList[i * 4], bz = rockList[i * 4 + 1], dia = rockList[i * 4 + 2], hgt = rockList[i * 4 + 3];
+    if (hgt < 0.22) continue;
+    const dx = bx - cx, dz = bz - cz;
+    if (dx * dx + dz * dz > 42 * 42) continue;
+    _nsP.set(bx, heightAt(bx, bz) + hgt * 0.22, bz);
+    _nsE.set(0.06 * Math.sin(i), (i * 2.39996) % (Math.PI * 2), 0.06 * Math.cos(i));
+    _nsQ.setFromEuler(_nsE);
+    _nsS.set(dia * 0.50, Math.max(0.24, hgt), dia * 0.48);
+    _nsM.compose(_nsP, _nsQ, _nsS);
+    nearShadowRocks.setMatrixAt(cnt++, _nsM);
+  }
+  nearShadowRocks.count = cnt;
+  nearShadowRocks.instanceMatrix.needsUpdate = true;
 }
 
 // ---------- sky: stars, sun, earth ----------
@@ -332,7 +400,7 @@ let challengeSeed = 42;
   const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
   const pts: number[] = [];
   for (let i = 0; i < 1400; i++) {
-    const u = rnd() * 2 - 1, th = rnd() * Math.PI * 2, rr = Math.sqrt(1 - u * u), R = 65000;
+    const u = rnd() * 2 - 1, th = rnd() * Math.PI * 2, rr = Math.sqrt(1 - u * u), R = 152000;
     if (u < -0.05) continue;
     pts.push(R * rr * Math.cos(th), R * u, R * rr * Math.sin(th));
   }
@@ -345,53 +413,102 @@ function discTexture(draw: (ctx: CanvasRenderingContext2D, S: number) => void, S
   draw(cv.getContext('2d')!, S);
   const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
-// South Pole sun ~2 deg elevation, placed toward the north so long shadows fall toward the viewer side
-const sunAz = THREE.MathUtils.degToRad(8), sunEl = THREE.MathUtils.degToRad(2.2); // toward north, where the horizon dips below 0 deg
-const sunDir = new THREE.Vector3(Math.sin(sunAz) * Math.cos(sunEl), Math.sin(sunEl), -Math.cos(sunAz) * Math.cos(sunEl));
-{
-  const sun = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: discTexture((ctx, S) => {
-      const g = ctx.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
-      g.addColorStop(0, 'rgba(255,255,250,1)'); g.addColorStop(0.18, 'rgba(255,250,230,1)');
-      g.addColorStop(0.3, 'rgba(255,240,200,0.35)'); g.addColorStop(1, 'rgba(255,240,200,0)');
-      ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
-    }), depthWrite: false,
-  }));
-  sun.position.copy(sunDir).multiplyScalar(55000);
-  sun.scale.setScalar(5100);
-  sun.name = 'sun'; scene.add(sun);
-}
-{
-  // Earth low above the horizon, roughly opposite the sun
-  const earthDir = new THREE.Vector3(Math.sin(sunAz - 0.75), Math.sin(THREE.MathUtils.degToRad(6)), -Math.cos(sunAz - 0.75)).normalize();
-  const earth = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: discTexture((ctx, S) => {
-      const c = S / 2, R = S * 0.42;
-      ctx.save(); ctx.beginPath(); ctx.arc(c, c, R, 0, Math.PI * 2); ctx.clip();
-      const g = ctx.createRadialGradient(c - R * 0.3, c - R * 0.3, R * 0.1, c, c, R);
-      g.addColorStop(0, '#6fb3ff'); g.addColorStop(0.7, '#1f5fc4'); g.addColorStop(1, '#0b2a66');
-      ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
-      ctx.fillStyle = 'rgba(235,240,255,0.85)';
-      const blob = (x: number, y: number, rx: number, ry: number, rot: number) => { ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot, 0, Math.PI * 2); ctx.fill(); };
-      blob(c - 30, c - 20, 34, 14, 0.4); blob(c + 25, c + 10, 26, 10, -0.6); blob(c - 5, c + 40, 30, 8, 0.1); blob(c + 40, c - 45, 18, 7, 0.3);
-      ctx.fillStyle = 'rgba(120,200,120,0.55)';
-      blob(c - 40, c + 25, 22, 16, 0.2); blob(c + 30, c - 15, 18, 22, -0.3); blob(c + 5, c + 5, 12, 18, 0.5);
-      ctx.restore();
-      const rim = ctx.createRadialGradient(c, c, R * 0.9, c, c, R * 1.15);
-      rim.addColorStop(0, 'rgba(120,180,255,0.35)'); rim.addColorStop(1, 'rgba(120,180,255,0)');
-      ctx.fillStyle = rim; ctx.fillRect(0, 0, S, S);
-    }), depthWrite: false,
-  }));
-  earth.position.copy(earthDir).multiplyScalar(58000);
-  earth.scale.setScalar(3100);
-  earth.name = 'earth'; scene.add(earth);
+// v11: Real selenocentric ephemeris Sun & Earth at Mons Mouton (84.7517°S, 32.8136°E)
+const sunDir = skyState.sunDir.clone();
+const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: discTexture((ctx, S) => {
+    const g = ctx.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    g.addColorStop(0, 'rgba(255,255,252,1)');
+    g.addColorStop(0.14, 'rgba(255,252,238,1)');
+    g.addColorStop(0.24, 'rgba(255,245,210,0.42)');
+    g.addColorStop(0.55, 'rgba(255,235,190,0.08)');
+    g.addColorStop(1, 'rgba(255,235,190,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, S, S);
+  }),
+  depthWrite: false,
+  fog: false,
+}));
+sunSprite.name = 'sun';
+scene.add(sunSprite);
+
+// Physically phased 3D Earth sphere (true ~1.90 deg angular diameter, lit directly by sunDir)
+const earthObj = createPhasedEarthMesh();
+scene.add(earthObj.mesh);
+
+// High-contrast airless lunar directional Sun with rover-following 1024x1024 long-shadow frustum
+const sunLight = new THREE.DirectionalLight(0xfff8ee, 3.85);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(1024, 1024);
+const SHADOW_EXT = 34;
+sunLight.shadow.camera.left = -SHADOW_EXT;
+sunLight.shadow.camera.right = SHADOW_EXT;
+sunLight.shadow.camera.top = SHADOW_EXT;
+sunLight.shadow.camera.bottom = -SHADOW_EXT;
+sunLight.shadow.camera.near = 2;
+sunLight.shadow.camera.far = 260;
+sunLight.shadow.bias = -0.0008;
+sunLight.shadow.normalBias = 0.04;
+scene.add(sunLight);
+scene.add(sunLight.target);
+
+// Faint cool Earthshine directional fill from real Earth position + minimal lunar regolith mutual bounce
+const earthFillLight = new THREE.DirectionalLight(0x6b9cff, 0.16);
+scene.add(earthFillLight);
+const hemiLight = new THREE.HemisphereLight(0x181c28, 0x262523, 0.22);
+scene.add(hemiLight);
+const ambLight = new THREE.AmbientLight(0x181a20, 0.12);
+scene.add(ambLight);
+
+function updateShadowFrustum(cx: number, cy: number, cz: number) {
+  // Snap shadow target to texel grid to eliminate shadow edge shimmer when driving
+  const texelM = (SHADOW_EXT * 2) / 1024;
+  const sx = Math.round(cx / texelM) * texelM;
+  const sz = Math.round(cz / texelM) * texelM;
+  sunLight.target.position.set(sx, cy, sz);
+  sunLight.target.updateMatrixWorld();
+  // Clamp shadow elevation >= 3.2 deg for clean shadow projection even when grazing horizon
+  const effEl = Math.max(THREE.MathUtils.degToRad(3.2), Math.asin(THREE.MathUtils.clamp(sunDir.y, -1, 1)));
+  const az = Math.atan2(sunDir.x, -sunDir.z);
+  const sdx = Math.sin(az) * Math.cos(effEl), sdy = Math.sin(effEl), sdz = -Math.cos(az) * Math.cos(effEl);
+  sunLight.position.set(sx + sdx * 110, cy + sdy * 110, sz + sdz * 110);
 }
 
-const sunLight = new THREE.DirectionalLight(0xfff6e6, 3.2);
-sunLight.position.copy(sunDir).multiplyScalar(400);
-scene.add(sunLight);
-scene.add(new THREE.HemisphereLight(0x3a4258, 0x4a4640, 0.9));
-scene.add(new THREE.AmbientLight(0x505050, 0.6));
+function applyLunarEpoch(ms: number) {
+  lunarEpochMs = ms;
+  skyState = computeLunarEphemeris(new Date(ms));
+  sunDir.copy(skyState.sunDir);
+  hapkeUniforms.uSunDir.value.copy(sunDir);
+
+  // Sun sprite at 128 km (0.53 deg photosphere core + soft optical corona)
+  const SUN_DIST = 128000;
+  sunSprite.position.copy(sunDir).multiplyScalar(SUN_DIST);
+  sunSprite.scale.setScalar(SUN_DIST * Math.tan(THREE.MathUtils.degToRad(2.2)));
+
+  // 3D Earth at 134 km with exact angular diameter (~1.90 deg -> radius = D * tan(diam/2))
+  const EARTH_DIST = 134000;
+  earthObj.mesh.position.copy(skyState.earthDir).multiplyScalar(EARTH_DIST);
+  const earthR = EARTH_DIST * Math.tan(THREE.MathUtils.degToRad(skyState.earthAngDiamDeg * 0.5));
+  earthObj.mesh.scale.setScalar(earthR);
+  earthObj.mesh.rotation.y = (ms / 86400000) * Math.PI * 2;
+  earthObj.uniforms.uSunDir.value.copy(sunDir);
+
+  // Airless lunar intensity scaling
+  const elFade = THREE.MathUtils.smoothstep(skyState.sunElDeg, -1.2, 1.5);
+  sunLight.intensity = 0.08 + 3.8 * elFade;
+  sunLight.castShadow = elFade > 0.15;
+  earthFillLight.position.copy(skyState.earthDir).multiplyScalar(300);
+  earthFillLight.intensity = 0.08 + 0.16 * skyState.earthSunlitFrac;
+
+  const valEl = document.getElementById('valEpoch');
+  if (valEl) valEl.textContent = skyState.isoUtc;
+  const skyEl = document.getElementById('skyStats');
+  if (skyEl) {
+    skyEl.innerHTML =
+      `Sun: <b>Az ${skyState.sunAzDeg.toFixed(1)}° · El ${skyState.sunElDeg.toFixed(2)}°</b><br/>` +
+      `Earth: <b>Az ${skyState.earthAzDeg.toFixed(1)}° · El ${skyState.earthElDeg.toFixed(2)}°</b> (${(skyState.earthSunlitFrac * 100).toFixed(0)}% lit, ${skyState.earthAngDiamDeg.toFixed(2)}°)`;
+  }
+}
+applyLunarEpoch(lunarEpochMs);
 
 // ---------- 4th Rock LowArms rover ----------
 const rover = new THREE.Group(); // positioned at ground contact center; +z forward? we'll use -z forward like camera default
@@ -500,12 +617,40 @@ cameraRig.add(headYaw);
 headYaw.add(camera);
 let viewIdx = 2; // v10: start in Hero Showcase Chase Cam (3/4 framing of rover, solar array, Moon Base & lunar boulders)
 let lookYaw = 0.22, lookPitch = -0.13;
+// v11: Seated cockpit reference bezel (grounds 1:1 Quest 2 rover scale & cuts VR motion sickness)
+const cockpitFrame = new THREE.Group();
+{
+  const bezelMat = new THREE.MeshStandardMaterial({ color: 0x1e242c, roughness: 0.62, metalness: 0.55 });
+  const railMat = new THREE.MeshStandardMaterial({ color: 0x454f5c, roughness: 0.48, metalness: 0.72 });
+  const accentMat = new THREE.MeshBasicMaterial({ color: 0x38e89e });
+  // Lower forward dash cowling above the 0.81 m rover top deck
+  const cowl = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.08, 0.22), bezelMat);
+  cowl.position.set(0, 0.94, -0.64);
+  cowl.rotation.x = 0.28;
+  // Subtle angled left/right grab-bar struts at lower periphery
+  const strutGeo = new THREE.CylinderGeometry(0.016, 0.016, 0.36, 8);
+  const strutL = new THREE.Mesh(strutGeo, railMat);
+  strutL.position.set(-0.49, 1.06, -0.60);
+  strutL.rotation.set(0.32, 0, 0.22);
+  const strutR = new THREE.Mesh(strutGeo, railMat);
+  strutR.position.set(0.49, 1.06, -0.60);
+  strutR.rotation.set(0.32, 0, -0.22);
+  // Crisp thin centerline attitude index bar
+  const idxBar = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.008, 0.012), accentMat);
+  idxBar.position.set(0, 0.99, -0.58);
+  cockpitFrame.add(cowl, strutL, strutR, idxBar);
+  cockpitFrame.visible = false;
+  rover.add(cockpitFrame);
+}
+
+// True seated cockpit eye height: 0.81 m top deck + 0.67 m seated eye = 1.48 m above ground
 function applyView() {
-  if (viewIdx === 0) { cameraRig.position.set(0, 1.32, 0.62); lookYaw = 0; lookPitch = -0.12; }
+  if (viewIdx === 0) { cameraRig.position.set(0, 1.48, 0.22); lookYaw = 0; lookPitch = -0.10; }
   else if (viewIdx === 1) { cameraRig.position.set(0, 2.35, -0.62); lookYaw = 0; lookPitch = -0.12; }
   else if (viewIdx === 2) { cameraRig.position.set(1.25, 2.15, 5.25); lookYaw = 0.22; lookPitch = -0.13; }
   else if (viewIdx === 3) { cameraRig.position.set(-2.35, 0.72, -0.25); lookYaw = -Math.PI / 2; lookPitch = -0.14; } // wheel close-up
   else { cameraRig.position.set(0, 3800, 6200); lookYaw = 0; lookPitch = -0.52; } // Mesa Overview (full 60 km Mons Mouton)
+  cockpitFrame.visible = viewIdx === 0 || renderer.xr.isPresenting;
   document.getElementById('bView')!.textContent = 'View: ' + VIEWS[viewIdx] + ' [C]';
 }
 applyView();
@@ -529,7 +674,7 @@ const SOLAR_EL_PIVOT = new THREE.Vector3(-0.9915, 0.8495, 0);
 {
   const pmrem = new THREE.PMREMGenerator(renderer);
   scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-  scene.environmentIntensity = 0.55;
+  scene.environmentIntensity = 0.22;
   pmrem.dispose();
 }
 const roverFail = (err: unknown) => {
@@ -542,6 +687,9 @@ dracoLoader.setDecoderConfig({ type: 'js' }); // JS decoder only: no binary .was
 gltfLoader.setDRACOLoader(dracoLoader);
 // v8: articulated Three.js rocker-bogie + 18" Perseverance-style metal wheels + payload bay
 const roverVisuals = new RoverVisualAssembly(DEFAULT_MITIGATION);
+roverVisuals.root.traverse((o) => {
+  if ((o as THREE.Mesh).isMesh) { o.castShadow = true; o.receiveShadow = true; }
+});
 scene.add(roverVisuals.root);
 for (const p of proceduralParts) p.visible = false;
 
@@ -566,6 +714,8 @@ const onRover = (gltf: { scene: THREE.Group }) => {
   model.traverse((o) => {
     const m = o as THREE.Mesh;
     if (m.isMesh) {
+      m.castShadow = true;
+      m.receiveShadow = true;
       const g = m.geometry;
       tris += (g.index ? g.index.count : g.attributes.position.count) / 3;
       const mats = Array.isArray(m.material) ? m.material : [m.material];
@@ -629,10 +779,10 @@ function placeHud() {
     // v4: use ONLY the headset's local height (local-floor pose, relative to the rig).
     // Never read world Y here: world Y includes cameraRig.position.y and feeds back every frame.
     const localHeadY = THREE.MathUtils.clamp(renderer.xr.getCamera().position.y || 1.15, 0.5, 2.0);
-    const target = viewIdx === 0 ? 1.35 : viewIdx === 1 ? 2.2 : viewIdx === 2 ? 2.0 : 0.9;
-    const baseY = viewIdx === 0 ? 0.62 : viewIdx === 1 ? -0.62 : viewIdx === 2 ? 5.2 : -0.25;
-    cameraRig.position.set(0, target - localHeadY, baseY); // absolute, non-accumulating
-    hudPanel.position.set(0, localHeadY + 0.30, 0);
+    const target = viewIdx === 0 ? 1.48 : viewIdx === 1 ? 2.35 : viewIdx === 2 ? 2.15 : 0.85;
+    const baseZ = viewIdx === 0 ? 0.22 : viewIdx === 1 ? -0.62 : viewIdx === 2 ? 5.25 : -0.25;
+    cameraRig.position.set(0, target - localHeadY + cockpitVibY, baseZ); // absolute, non-accumulating
+    hudPanel.position.set(0, localHeadY + 0.24, 0);
     hudPanel.rotation.set(0, 0, 0);
   } else {
     hudPanel.position.set(0, 0.30, 0);
@@ -676,6 +826,7 @@ function toggleEngPanel() {
 
 function reset() {
   rx = spawn.x; rz = spawn.z; heading = 0; distance = 0; blocked = false;
+  wheelEffects.reset();
   if (sim) {
     sim.resetPose(spawn.x, spawn.z, 0);
     roverVisuals.syncFromSim(sim);
@@ -717,11 +868,14 @@ window.addEventListener('keydown', (e) => {
   if (k === 'f') toggleAvoid();
   if (k === 'm') cycleSwerveMode();
   if (k === 'p') toggleEngPanel();
+  if (k === 'u') toggleAudio();
+  if (k === 'n') toggleVignette();
+  lunarAudio.unlock();
 });
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
 
 let dragging = false, lastX = 0, lastY = 0;
-renderer.domElement.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+renderer.domElement.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; lunarAudio.unlock(); });
 window.addEventListener('pointerup', () => { dragging = false; });
 window.addEventListener('pointermove', (e) => {
   if (!dragging || renderer.xr.isPresenting) return;
@@ -739,6 +893,50 @@ document.getElementById('bView')!.onclick = cycleView;
 document.getElementById('bReset')!.onclick = reset;
 document.getElementById('bSwerve')!.onclick = cycleSwerveMode;
 document.getElementById('bPanel')!.onclick = toggleEngPanel;
+function toggleAudio() {
+  const muted = lunarAudio.toggleMute();
+  const b = document.getElementById('bAudio');
+  if (b) { b.textContent = muted ? 'Audio: OFF [U]' : 'Audio: ON [U]'; b.classList.toggle('on', !muted); }
+}
+function toggleVignette() {
+  vrComfort.enabled = !vrComfort.enabled;
+  const b = document.getElementById('bVignette');
+  if (b) { b.textContent = vrComfort.enabled ? 'Vignette: ON [N]' : 'Vignette: OFF [N]'; b.classList.toggle('on', vrComfort.enabled); }
+}
+document.getElementById('bAudio')!.onclick = toggleAudio;
+document.getElementById('bVignette')!.onclick = toggleVignette;
+
+// Lunar Ephemeris UI controls
+const slEpoch = document.getElementById('slEpoch') as HTMLInputElement | null;
+if (slEpoch) {
+  slEpoch.oninput = () => {
+    const offsetDays = parseFloat(slEpoch.value);
+    applyLunarEpoch(DEFAULT_SUNLIT_EPOCH_MS + offsetDays * 86400000);
+    document.getElementById('bEpochSunlit')?.classList.remove('on');
+    document.getElementById('bEpochLive')?.classList.remove('on');
+    document.getElementById('bEpochHigh')?.classList.remove('on');
+  };
+}
+document.getElementById('bEpochSunlit')?.addEventListener('click', () => {
+  if (slEpoch) slEpoch.value = '0';
+  applyLunarEpoch(DEFAULT_SUNLIT_EPOCH_MS);
+  document.getElementById('bEpochSunlit')?.classList.add('on');
+  document.getElementById('bEpochLive')?.classList.remove('on');
+  document.getElementById('bEpochHigh')?.classList.remove('on');
+});
+document.getElementById('bEpochLive')?.addEventListener('click', () => {
+  applyLunarEpoch(Date.now());
+  document.getElementById('bEpochLive')?.classList.add('on');
+  document.getElementById('bEpochSunlit')?.classList.remove('on');
+  document.getElementById('bEpochHigh')?.classList.remove('on');
+});
+document.getElementById('bEpochHigh')?.addEventListener('click', () => {
+  if (slEpoch) slEpoch.value = '4';
+  applyLunarEpoch(Date.UTC(2027, 0, 19, 17, 0, 0)); // Sun Az 2.7°, El +5.83°
+  document.getElementById('bEpochHigh')?.classList.add('on');
+  document.getElementById('bEpochSunlit')?.classList.remove('on');
+  document.getElementById('bEpochLive')?.classList.remove('on');
+});
 
 // VR button
 const vrBtn = VRButton.createButton(renderer);
@@ -753,8 +951,33 @@ const styleVR = () => {
 };
 styleVR();
 new MutationObserver(() => { if (vrBtn.textContent === 'ENTER VR') vrBtn.textContent = 'ENTER VR (Quest 2)'; }).observe(vrBtn, { childList: true, characterData: true, subtree: true });
-renderer.xr.addEventListener('sessionstart', () => { styleVR(); document.getElementById('ui')!.style.display = 'none'; document.getElementById('engPanel')!.style.display = 'none'; });
-renderer.xr.addEventListener('sessionend', () => { applyView(); styleVR(); document.getElementById('ui')!.style.display = 'flex'; if (engPanelOn) document.getElementById('engPanel')!.style.display = 'block'; });
+renderer.xr.addEventListener('sessionstart', () => {
+  // Auto-enter true 1:1 seated cockpit view on Quest 2 & enable Fixed Foveated Rendering
+  viewIdx = 0;
+  applyView();
+  cockpitFrame.visible = true;
+  lunarAudio.unlock();
+  renderer.shadowMap.type = THREE.PCFShadowMap; // faster Adreno 650 shadow sampling in VR
+  try {
+    renderer.xr.setFramebufferScaleFactor(1.0);
+    renderer.xr.setFoveation(1.0);
+    xrFoveationActive = true;
+    xrFoveationLevel = 1.0;
+  } catch {
+    xrFoveationActive = false;
+  }
+  styleVR();
+  document.getElementById('ui')!.style.display = 'none';
+  document.getElementById('engPanel')!.style.display = 'none';
+});
+renderer.xr.addEventListener('sessionend', () => {
+  xrFoveationActive = false;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  applyView();
+  styleVR();
+  document.getElementById('ui')!.style.display = 'flex';
+  if (engPanelOn) document.getElementById('engPanel')!.style.display = 'block';
+});
 if (!navigator.xr) {
   vrBtn.textContent = 'VR NOT AVAILABLE IN THIS BROWSER';
 }
@@ -1587,14 +1810,15 @@ function drawHUD(fps: number) {
   else banner = (tel ? SWERVE_MODE_LABELS[tel.swerveMode] : 'DRIVE') + ' · ' + spd.toFixed(2) + ' m/s';
   hudText(ctx, banner, cx, 236, 'bold 36px "Courier New", monospace', bcol, 'center');
   hudText(ctx, status + ' ' + s.toFixed(1) + '°', cx - 640, 236, 'bold 36px "Courier New", monospace', col, 'center');
-  hudText(ctx, 'v10 · ENG SIM · ' + HUD_MODES[hudMode], cx + 660, 236, 'bold 36px "Courier New", monospace', '#ffe45c', 'center');
+  hudText(ctx, 'v11 · ENG SIM · ' + HUD_MODES[hudMode], cx + 660, 236, 'bold 38px "Courier New", monospace', '#ffe45c', 'center');
   if (hudMode === 0) {
     const srcInf = qTerrain.sourceAt(rx, rz);
     const srcLbl = srcInf.source.replace('_', ' ').toUpperCase() + ' (LOD ' + srcInf.lod + ', ' + srcInf.resolutionM.toFixed(0) + 'm)';
+    const skyShort = `SUN ${skyState.sunAzDeg.toFixed(0)}°/${skyState.sunElDeg.toFixed(1)}° · EARTH ${skyState.earthAzDeg.toFixed(0)}°/${skyState.earthElDeg.toFixed(1)}° (${(skyState.earthSunlitFrac * 100).toFixed(0)}%)`;
     const subLine = autoNav.active && lastAutoRes
-      ? 'LL4 STEREO: ' + lastAutoRes.detections.length + ' det · GOAL ' + lastAutoRes.goalDistM.toFixed(1) + 'm · ' + srcLbl
-      : 'MONS MOUTON 1,857 km² · ' + srcLbl + ' · ' + qTerrain.getActiveTileCount() + ' tiles · CHAL ' + (challengeOn ? 'ON(#' + challengeSeed + ')' : 'OFF');
-    hudText(ctx, subLine, cx, 282, 'bold 28px "Courier New", monospace', 'rgba(200,230,255,0.95)', 'center');
+      ? 'LL4: ' + lastAutoRes.detections.length + ' det · GOAL ' + lastAutoRes.goalDistM.toFixed(1) + 'm · ' + skyShort
+      : skyShort + ' · ' + skyState.isoUtc;
+    hudText(ctx, subLine, cx, 274, 'bold 26px "Courier New", monospace', 'rgba(210,238,255,0.98)', 'center');
   }
 
   if (hudMode === 0) {
@@ -1620,7 +1844,7 @@ function drawHUD(fps: number) {
       L.push([hazRim[i] ? 'CRATER RIM' : 'NO-GO SLOPE', hazS[i].toFixed(0) + '° · ' + qHaz.d.toFixed(0) + 'm', qHaz.d < 30 ? RED : AMBER]);
     } else L.push(['NO-GO SLOPE', '>200 m', AMBER]);
     L.forEach(([k, v, c], i) => {
-      const y = 296 + i * 76;
+      const y = 314 + i * 72;
       hudText(ctx, k, 28, y, 'bold 28px "Courier New", monospace', 'rgba(170,255,205,0.95)');
       hudText(ctx, v, 28, y + 36, 'bold 40px "Courier New", monospace', c);
     });
@@ -2032,7 +2256,9 @@ function setChallengeMode(on: boolean, seed = challengeSeed) {
     }
     mesh.count = b.length;
     challengeCount = b.length;
-    challengeRockMesh = mesh;
+    mesh.castShadow = false;
+  mesh.receiveShadow = true;
+  challengeRockMesh = mesh;
     scene.add(mesh);
   } else {
     qTerrain.heightModifier = null;
@@ -2214,6 +2440,14 @@ function startAutonomousRun(sx: number, sz: number, gx: number, gz: number) {
 
 // ---------- loop ----------
 let curSpeed = 0;
+let cockpitVibY = 0;
+let cockpitVibPitch = 0;
+let cockpitVibRoll = 0;
+let prevWheelLoadSum = 0;
+let grouserVibPhase = 0;
+const wheelSamples: WheelSample[] = Array.from({ length: 6 }, () => ({
+  x: 0, y: 0, z: 0, headingRad: 0, speedMs: 0, slip: 0, inContact: false,
+}));
 const clock = new THREE.Clock();
 let fpsAvg = 72;
 const _eul = new THREE.Euler();
@@ -2233,7 +2467,10 @@ function syncRoverGroupFromSim(tel: RoverSimTelemetry) {
   rover.position.set(rx, groundY, rz);
   rover.rotation.set(0, heading, 0);
   roverVisuals.syncFromSim(sim);
-  qTerrain.updateLOD(rx, rz);
+  hapkeUniforms.uCurvOrigin.value.set(rx, rz);
+  updateShadowFrustum(rx, groundY, rz);
+  updateNearRockShadows(rx, rz);
+  qTerrain.updateLOD(rx, rz, false, renderer.xr.isPresenting);
   if (Math.hypot(rx - lastHazX, rz - lastHazZ) > 120) {
     lastHazX = rx; lastHazZ = rz;
     rebuildHazardsAround(rx, rz);
@@ -2343,12 +2580,51 @@ renderer.setAnimationLoop(() => {
   updateSolar(dt);
   updateBaseTrackers();
 
+  // v11: Wheel tracks, vacuum ballistic dust, structure-borne spatial audio & subtle cockpit suspension vibration
+  let loadSumN = 0;
+  let groundedCount = 0;
+  for (let i = 0; i < Math.min(tel.wheels.length, 6); i++) {
+    const w = tel.wheels[i];
+    const ws = wheelSamples[i];
+    ws.x = w.worldPos.x;
+    ws.y = w.worldPos.y;
+    ws.z = w.worldPos.z;
+    ws.headingRad = heading + w.steerRad;
+    ws.speedMs = curSpeed;
+    ws.slip = w.slipRatio;
+    ws.inContact = w.grounded;
+    loadSumN += w.normalLoadN;
+    if (w.grounded) groundedCount++;
+  }
+  wheelEffects.update(wheelSamples, dt, heightAt, terrainNormalAt);
+  lunarAudio.update(curSpeed, omegaCmd, loadSumN, groundedCount, dt);
+
+  // Subtle suspension & grouser cockpit vibration (capped <= 3.5 mm / 0.28 deg for VR comfort)
+  const spdAbs = Math.abs(curSpeed);
+  const loadImpulse = Math.min(1, Math.abs(loadSumN - prevWheelLoadSum) / 420);
+  prevWheelLoadSum = loadSumN;
+  const grouserFreq = (GEOM.baseGrouserCount * spdAbs) / (2 * Math.PI * GEOM.wheelRadius);
+  grouserVibPhase += grouserFreq * dt * Math.PI * 2;
+  const vibAmp = spdAbs > 0.05 ? Math.min(0.0035, 0.0008 + spdAbs * 0.0007 + loadImpulse * 0.0018) : 0;
+  const targetVibY = Math.sin(grouserVibPhase) * vibAmp;
+  const targetVibP = Math.cos(grouserVibPhase * 0.7) * vibAmp * 0.9;
+  const targetVibR = Math.sin(grouserVibPhase * 0.5 + 1.1) * vibAmp * 0.8;
+  const vk = 1 - Math.exp(-dt * 18);
+  cockpitVibY += (targetVibY - cockpitVibY) * vk;
+  cockpitVibPitch += (targetVibP - cockpitVibPitch) * vk;
+  cockpitVibRoll += (targetVibR - cockpitVibRoll) * vk;
+
+  // VR comfort vignette (active during yaw turns or higher-speed cockpit/VR driving)
+  vrComfort.update(omegaCmd, curSpeed, renderer.xr.isPresenting || viewIdx === 0, dt);
+
   if (renderer.xr.isPresenting) {
     headYaw.rotation.set(0, lookYaw, 0);
     camera.rotation.set(0, 0, 0);
   } else {
     headYaw.rotation.set(0, 0, 0);
-    camera.rotation.set(lookPitch, lookYaw, 0, 'YXZ');
+    const vibScale = viewIdx === 0 ? 1.0 : 0.0;
+    camera.rotation.set(lookPitch + cockpitVibPitch * vibScale, lookYaw, cockpitVibRoll * vibScale, 'YXZ');
+    if (viewIdx === 0) cameraRig.position.y = 1.48 + cockpitVibY;
   }
   dash.visible = false;
 
@@ -2447,6 +2723,12 @@ document.getElementById('loading')!.style.display = 'none';
       lastAutoRes = res;
       latestTel = sim.step(1 / 60, res.vxCmd, res.vyCmd, res.omegaCmd);
       syncRoverGroupFromSim(latestTel);
+      for (let wi = 0; wi < Math.min(latestTel.wheels.length, 6); wi++) {
+        const w = latestTel.wheels[wi], ws = wheelSamples[wi];
+        ws.x = w.worldPos.x; ws.y = w.worldPos.y; ws.z = w.worldPos.z;
+        ws.headingRad = heading + w.steerRad; ws.speedMs = curSpeed; ws.slip = w.slipRatio; ws.inContact = w.grounded;
+      }
+      wheelEffects.update(wheelSamples, 1 / 60, heightAt, terrainNormalAt);
       if (res.localArcWorld.length >= 2) {
         const posAttr = localArcGeo.attributes.position as THREE.BufferAttribute;
         const nPts = Math.min(res.localArcWorld.length, posAttr.count);
@@ -2476,5 +2758,28 @@ document.getElementById('loading')!.style.display = 'none';
     rockCounts: { orbitalShadow: orbitalShadowCount, dtmUnverified: dtmUnverifiedCount, statistical: statisticalCount, challenge: challengeCount },
     challengeOn, challengeSeed,
     autoNavActive: autoNav.active, lastAutoRes, runLog: autoNav.log,
+    v11: {
+      epochUtc: skyState.isoUtc,
+      sunAzDeg: skyState.sunAzDeg,
+      sunElDeg: skyState.sunElDeg,
+      earthAzDeg: skyState.earthAzDeg,
+      earthElDeg: skyState.earthElDeg,
+      earthAngDiamDeg: skyState.earthAngDiamDeg,
+      earthSunlitFrac: skyState.earthSunlitFrac,
+      shadowMapEnabled: renderer.shadowMap.enabled,
+      xrFoveationActive,
+      xrFoveationLevel,
+      audioMuted: lunarAudio.isMuted,
+      vignetteOn: vrComfort.enabled,
+    },
   }),
+  setLunarEpoch: (isoOrMs: string | number) => {
+    const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
+    if (!Number.isNaN(ms)) applyLunarEpoch(ms);
+    drawHUD(fpsAvg);
+    return skyState;
+  },
+  setLiveUtc: () => { applyLunarEpoch(Date.now()); drawHUD(fpsAvg); return skyState; },
+  toggleAudio,
+  toggleVignette,
 };

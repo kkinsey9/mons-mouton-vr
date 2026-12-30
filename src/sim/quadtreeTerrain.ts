@@ -124,6 +124,10 @@ export class QuadtreeTerrain {
     return new QuadtreeTerrain(manRes, binBuf, regolithTex);
   }
 
+  public getMaterials(): [THREE.MeshStandardMaterial, THREE.MeshStandardMaterial] {
+    return [this.matPlain, this.matOverlay];
+  }
+
   public setOverlay(on: boolean): void {
     this.overlayOn = on;
     const mat = on ? this.matOverlay : this.matPlain;
@@ -264,6 +268,8 @@ export class QuadtreeTerrain {
     mesh = new THREE.Mesh(geo, this.overlayOn ? this.matOverlay : this.matPlain);
     mesh.position.set(x0 + sz / 2, 0, z0 + sz / 2);
     mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = meta.l >= 6;
     this.meshCache.set(meta.k, mesh);
     return mesh;
   }
@@ -273,7 +279,7 @@ export class QuadtreeTerrain {
    * Splits a node if its 4 children exist and distance < 1.85 * tileSize.
    * Keeps active tile count around ~20-32 tiles (~160k-250k tris, Quest 2 safe).
    */
-  public updateLOD(focusX: number, focusZ: number, force = false): number {
+  public updateLOD(focusX: number, focusZ: number, force = false, vrMode = false): number {
     if (!force && Math.hypot(focusX - this.lastFocusX, focusZ - this.lastFocusZ) < 18) {
       return this.activeKeys.size;
     }
@@ -293,7 +299,8 @@ export class QuadtreeTerrain {
       const dist = Math.hypot(cx - focusX, cz - focusZ);
 
       // Check if we should subdivide (all 4 children present and close enough)
-      if (lod < 8 && dist < sz * 0.92) {
+      const splitFactor = vrMode ? 0.78 : 0.92;
+      if (lod < 8 && dist < sz * splitFactor) {
         const c00 = this.metaMap.has(`${lod + 1}_${tx * 2}_${tz * 2}`);
         const c10 = this.metaMap.has(`${lod + 1}_${tx * 2 + 1}_${tz * 2}`);
         const c01 = this.metaMap.has(`${lod + 1}_${tx * 2}_${tz * 2 + 1}`);

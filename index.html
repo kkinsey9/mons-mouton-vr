@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
     <link rel="icon" href="data:," />
-    <title>4th Rock — Mons Mouton Mesa Engineering Simulation (VR) v10</title>
+    <title>4th Rock — Mons Mouton Mesa Engineering Simulation (VR) v11</title>
     <style>
       html, body { margin: 0; padding: 0; overflow: hidden; background: #000; color: #e8eef6; font-family: system-ui, -apple-system, sans-serif; }
       #ui {
@@ -61,7 +61,7 @@
     </style>
   </head>
   <body>
-    <div id="loading">Streaming NASA Mons Mouton Full Mesa (1,857 km²) Quadtree &amp; v10 Engineering Simulation…</div>
+    <div id="loading">Streaming NASA Mons Mouton Full Mesa (1,857 km²) Quadtree &amp; v11 Engineering Simulation…</div>
     <div id="ui">
       <button id="bOverlay" class="on">Slope GO/NO-GO [O]</button>
       <button id="bSpeed">Speed: 1.5 m/s [V]</button>
@@ -71,11 +71,13 @@
       <button id="bChallenge">Challenge: OFF</button>
       <button id="bLegend" class="on">Legend [L]</button>
       <button id="bPanel" class="on">Eng Panel [P]</button>
+      <button id="bAudio" class="on">Audio: ON [U]</button>
+      <button id="bVignette" class="on">Vignette: ON [N]</button>
       <button id="bReset">Reset [R]</button>
     </div>
 
     <div id="rockLegend">
-      <div class="lgTitle"><span>ROCK SOURCE PROVENANCE</span><span style="color:#5dff9a">v10</span></div>
+      <div class="lgTitle"><span>ROCK SOURCE PROVENANCE</span><span style="color:#5dff9a">v11</span></div>
       <div class="lgRow"><span style="color:#00f0ff">◆</span><span><b style="color:#00f0ff">ORBITAL-SHADOW</b> (<span id="lgOrbShad">442</span>)</span></div>
       <span class="lgSub">LROC NAC 0.9–1.0 m/px cast shadows (311 km² illum.)</span>
       <div class="lgRow"><span style="color:#f5c56b">■</span><span><b style="color:#f5c56b">DTM RELIEF, UNVERIFIED</b> (<span id="lgDtmUnv">376</span>)</span></div>
@@ -103,7 +105,7 @@
     </div>
 
     <div id="engPanel">
-      <h3><span>v10 ENG SIM · v31 PROVISIONAL</span><span style="color:#5dff9a">1/6 g</span></h3>
+      <h3><span>v11 ENG SIM · v31 PROVISIONAL</span><span style="color:#5dff9a">1/6 g</span></h3>
       <div class="row"><span>Payload: <b id="valMass">0 kg</b></span><input id="slMass" type="range" min="0" max="500" step="1" value="0" /></div>
       <div class="btnRow" style="margin-bottom:4px">
         <button id="bPay0">0 kg</button>
@@ -111,6 +113,17 @@
         <button id="bPay500">500 kg (Test&gt;Rated)</button>
       </div>
       <div class="row"><span>Hole Depth: <b id="valDepth">91% (450mm)</b></span><input id="slDepth" type="range" min="0" max="100" step="1" value="91" /></div>
+      <div class="sec">
+        <div>LUNAR EPHEMERIS (MONS MOUTON 84.75°S, 32.81°E):</div>
+        <div class="row"><span>Lunar Day: <b id="valEpoch">2027-01-15 18:00Z</b></span></div>
+        <div class="row"><input id="slEpoch" type="range" min="-14.76" max="14.76" step="0.08" value="0" style="width:100%" /></div>
+        <div class="btnRow">
+          <button id="bEpochSunlit" class="on">Morning (4° Sun)</button>
+          <button id="bEpochLive">Live UTC Now</button>
+          <button id="bEpochHigh">Noon (5.8° Sun)</button>
+        </div>
+        <div class="stat" id="skyStats" style="margin-top:3px;color:#ffe9a8">Sun: -- · Earth: --</div>
+      </div>
       <div class="sec">
         <div>SWERVE MODE [M / Quest R-B]:</div>
         <div class="btnRow">
@@ -164,7 +177,7 @@
       <div class="sec stat" id="engStats">Initializing physics…</div>
     </div>
     <div id="hint">
-      Desktop: W/S fwd · A/D strafe · Q/E yaw · G Mesa Start/Goal map · M swerve · F avoid · H HUD · C view · P panel<br />
+      Desktop: W/S fwd · A/D strafe · Q/E yaw · G Start/Goal · M swerve · U audio · N vignette · H HUD · C view · P panel<br />
       Quest 2 VR: L-stick translate · R-stick rotate · R-B swerve · L-X avoid · R-A overlay · Squeeze view
     </div>
     <script type="module" src="/src/main.ts"></script>
