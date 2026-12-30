@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
     <link rel="icon" href="data:," />
-    <title>4th Rock — Mons Mouton Mesa Engineering Simulation (VR) v9</title>
+    <title>4th Rock — Mons Mouton Mesa Engineering Simulation (VR) v10</title>
     <style>
       html, body { margin: 0; padding: 0; overflow: hidden; background: #000; color: #e8eef6; font-family: system-ui, -apple-system, sans-serif; }
       #ui {
@@ -44,6 +44,15 @@
         padding: 10px; font-family: "Courier New", monospace; font-size: 11px; color: #dce8f8;
       }
       #mapCanvas { width: 368px; height: 368px; border-radius: 8px; cursor: crosshair; display: block; border: 1px solid rgba(255,255,255,0.2); }
+      #rockLegend {
+        position: fixed; bottom: 56px; left: 10px; z-index: 12; width: 288px;
+        background: rgba(8, 13, 22, 0.84); border: 1px solid rgba(92, 238, 255, 0.38); border-radius: 9px;
+        padding: 8px 10px; font-family: "Courier New", monospace; font-size: 11px; color: #dce8f8;
+        backdrop-filter: blur(8px); line-height: 1.45;
+      }
+      #rockLegend .lgTitle { color: #ffe45c; font-weight: bold; letter-spacing: 0.4px; margin-bottom: 4px; display: flex; justify-content: space-between; }
+      #rockLegend .lgRow { display: flex; align-items: baseline; gap: 6px; margin: 2px 0; }
+      #rockLegend .lgSub { color: #9eb3cc; font-size: 10px; margin-left: 16px; display: block; }
       #loading {
         position: fixed; inset: 0; display: grid; place-items: center; background: #04060a; z-index: 30;
         font-size: 16px; letter-spacing: 0.4px;
@@ -52,7 +61,7 @@
     </style>
   </head>
   <body>
-    <div id="loading">Streaming NASA Mons Mouton Full Mesa (1,857 km²) Quadtree &amp; v9 Engineering Sim…</div>
+    <div id="loading">Streaming NASA Mons Mouton Full Mesa (1,857 km²) Quadtree &amp; v10 Engineering Simulation…</div>
     <div id="ui">
       <button id="bOverlay" class="on">Slope GO/NO-GO [O]</button>
       <button id="bSpeed">Speed: 1.5 m/s [V]</button>
@@ -60,8 +69,21 @@
       <button id="bSwerve" class="on">Swerve: FREE [M]</button>
       <button id="bMap">Mesa Start/Goal [G]</button>
       <button id="bChallenge">Challenge: OFF</button>
+      <button id="bLegend" class="on">Legend [L]</button>
       <button id="bPanel" class="on">Eng Panel [P]</button>
       <button id="bReset">Reset [R]</button>
+    </div>
+
+    <div id="rockLegend">
+      <div class="lgTitle"><span>ROCK SOURCE PROVENANCE</span><span style="color:#5dff9a">v10</span></div>
+      <div class="lgRow"><span style="color:#00f0ff">◆</span><span><b style="color:#00f0ff">ORBITAL-SHADOW</b> (<span id="lgOrbShad">442</span>)</span></div>
+      <span class="lgSub">LROC NAC 0.9–1.0 m/px cast shadows (311 km² illum.)</span>
+      <div class="lgRow"><span style="color:#f5c56b">■</span><span><b style="color:#f5c56b">DTM RELIEF, UNVERIFIED</b> (<span id="lgDtmUnv">376</span>)</span></div>
+      <span class="lgSub">3 m NAC DTM bumps outside shadow coverage</span>
+      <div class="lgRow"><span style="color:#8effb0">●</span><span><b style="color:#8effb0">STATISTICAL FILLER</b> (<span id="lgStat">630</span>)</span></div>
+      <span class="lgSub">0.15–2.0 m lunar highland SFD (sub-resolution)</span>
+      <div class="lgRow"><span style="color:#ff66d9">●</span><span><b style="color:#ff66d9">CHALLENGE MODE</b> (<span id="lgChal">0</span>)</span></div>
+      <span class="lgSub">Repeatable seeded perception stress obstacles</span>
     </div>
 
     <div id="mapModal">
@@ -81,7 +103,7 @@
     </div>
 
     <div id="engPanel">
-      <h3><span>v9 ENG SIM · v31 PROVISIONAL</span><span style="color:#5dff9a">1/6 g</span></h3>
+      <h3><span>v10 ENG SIM · v31 PROVISIONAL</span><span style="color:#5dff9a">1/6 g</span></h3>
       <div class="row"><span>Payload: <b id="valMass">0 kg</b></span><input id="slMass" type="range" min="0" max="500" step="1" value="0" /></div>
       <div class="btnRow" style="margin-bottom:4px">
         <button id="bPay0">0 kg</button>

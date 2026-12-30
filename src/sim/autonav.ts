@@ -10,7 +10,7 @@
 //   - Slip limit: 25% peak wheel slip biases away / triggers STOP if stalled
 //   - Pure-terrain rule: NO pre-planned full route line; only Start/Goal pins + short 5 m live local steering arc.
 
-export type RockSourceTag = 'orbital-mapped' | 'statistical' | 'challenge';
+export type RockSourceTag = 'orbital-shadow' | 'dtm-unverified' | 'statistical' | 'challenge';
 
 export interface WorldObstacleInput {
   x: number;

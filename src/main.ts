@@ -9,7 +9,8 @@ import { RockerBogieSim, RoverSimTelemetry } from './sim/rockerBogiePhysics';
 import { RoverVisualAssembly } from './sim/roverVisuals';
 import { SwerveMode, SWERVE_MODES, SWERVE_MODE_LABELS } from './sim/swerve';
 import { QuadtreeTerrain } from './sim/quadtreeTerrain';
-interface OrbitalBoulderFile { boulders: [number, number, number, number][]; }
+interface OrbitalShadowFile { coverage_valid_km2: number; coverage_illum_km2: number; total_detected: number; boulders: [number, number, number, number, number][]; }
+interface DtmUnverifiedFile { total: number; boulders: [number, number, number, number][]; }
 import { generateChallengeField, challengeHeightDelta, ChallengeField } from './sim/challenge';
 import { AutonomousNavigator, NavOutput, AutoNavRunLog, RockSourceTag, senseLimelight4Stereo, WorldObstacleInput } from './sim/autonav';
 
@@ -219,13 +220,14 @@ function makeRockTexture() {
 const rockList: number[] = []; // [x, z, dia, heightAboveGround] per rock (4 floats)
 const rockTags: RockSourceTag[] = []; // parallel tag: 'orbital-mapped' | 'statistical' | 'challenge'
 const rockMeshes: THREE.InstancedMesh[] = [];
-let orbitalCount = 0, statisticalCount = 0, challengeCount = 0;
+let orbitalShadowCount = 0, dtmUnverifiedCount = 0, statisticalCount = 0, challengeCount = 0;
 let baseRockCount = 0; // index boundary before dynamic challenge rocks
 const rockTexShared = makeRockTexture();
-const rockGeoSet = [makeLunarRock(11, 3, 1.0, 2), makeLunarRock(23, 3, 0.8, 3), makeLunarRock(37, 3, 1.2, 1), makeLunarRock(51, 2, 0.9, 2)];
-const statRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, vertexColors: true, roughness: 0.95, metalness: 0.0, color: 0xffffff });
-const orbitalRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, vertexColors: true, roughness: 0.90, metalness: 0.05, color: 0x9cd4e6 });
-const challengeRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, vertexColors: true, roughness: 0.92, metalness: 0.04, color: 0xf092cc });
+const rockGeoSet = [makeLunarRock(11, 3, 1.0, 2), makeLunarRock(23, 3, 0.85, 3), makeLunarRock(37, 3, 1.25, 1), makeLunarRock(51, 2, 0.9, 2)];
+const statRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, normalMap: regolith.normalMap, normalScale: new THREE.Vector2(0.18, 0.18), vertexColors: true, roughness: 0.96, metalness: 0.0, color: 0xbcb8b0 });
+const orbitalShadowMat = new THREE.MeshStandardMaterial({ map: rockTexShared, normalMap: regolith.normalMap, normalScale: new THREE.Vector2(0.24, 0.24), vertexColors: true, roughness: 0.84, metalness: 0.08, color: 0x9ce8fa });
+const dtmUnverMat = new THREE.MeshStandardMaterial({ map: rockTexShared, normalMap: regolith.normalMap, normalScale: new THREE.Vector2(0.20, 0.20), vertexColors: true, roughness: 0.92, metalness: 0.03, color: 0xe6c896 });
+const challengeRockMat = new THREE.MeshStandardMaterial({ map: rockTexShared, normalMap: regolith.normalMap, normalScale: new THREE.Vector2(0.20, 0.20), vertexColors: true, roughness: 0.90, metalness: 0.05, color: 0xf490d0 });
 let challengeRockMesh: THREE.InstancedMesh | null = null;
 let challengeField: ChallengeField = generateChallengeField(42, 0, 0, 120, false);
 let challengeOn = false;
@@ -233,32 +235,60 @@ let challengeSeed = 42;
 
 {
   const m = new THREE.Matrix4(), p = new THREE.Vector3(), q = new THREE.Quaternion(), e = new THREE.Euler(), sc = new THREE.Vector3();
-  // (A) REAL ORBITAL-MAPPED BOULDERS from 3 m LROC NAC DTM (NOBILE04 + NOBILE01)
+  // (A1) REAL ORBITAL-SHADOW BOULDERS detected from 0.90-1.00 m/px LROC NAC cast shadows (NOBILE04 + NOBILE01)
   try {
-    const orbData: OrbitalBoulderFile = await (await fetch(import.meta.env.BASE_URL + 'orbital_boulders.json')).json();
-    const orbMesh = new THREE.InstancedMesh(rockGeoSet[2], orbitalRockMat, orbData.boulders.length);
-    orbMesh.frustumCulled = false;
-    let nOrb = 0;
-    for (let i = 0; i < orbData.boulders.length; i++) {
-      const [bx, bz, dia, prom] = orbData.boulders[i];
-      if (Math.hypot(bx, bz) < 12) continue;
-      const sx = dia * 0.52;
-      const sy = Math.max(0.45, prom * 0.95);
+    const shData: OrbitalShadowFile = await (await fetch(import.meta.env.BASE_URL + 'orbital_shadow_boulders.json')).json();
+    const shMesh = new THREE.InstancedMesh(rockGeoSet[2], orbitalShadowMat, shData.boulders.length);
+    shMesh.frustumCulled = false;
+    let nSh = 0;
+    for (let i = 0; i < shData.boulders.length; i++) {
+      const [bx, bz, dia, hgt] = shData.boulders[i];
+      if (Math.hypot(bx, bz) < 10) continue;
+      const sx = dia * 0.54;
+      const sy = Math.max(0.24, hgt * 1.05);
       p.set(bx, heightAt(bx, bz) + sy * 0.22, bz);
       e.set(0.08 * Math.sin(i), (i * 2.39996) % (Math.PI * 2), 0.08 * Math.cos(i));
       q.setFromEuler(e);
-      sc.set(sx, sy, sx * (0.85 + 0.3 * ((i % 7) / 6)));
+      sc.set(sx, sy, sx * (0.86 + 0.28 * ((i % 7) / 6)));
       m.compose(p, q, sc);
-      orbMesh.setMatrixAt(nOrb++, m);
+      shMesh.setMatrixAt(nSh++, m);
       rockList.push(bx, bz, dia, sy);
-      rockTags.push('orbital-mapped');
+      rockTags.push('orbital-shadow');
     }
-    orbMesh.count = nOrb;
-    orbitalCount = nOrb;
-    scene.add(orbMesh);
-    rockMeshes.push(orbMesh);
+    shMesh.count = nSh;
+    orbitalShadowCount = nSh;
+    scene.add(shMesh);
+    rockMeshes.push(shMesh);
   } catch (err) {
-    console.warn('orbital_boulders.json failed to load', err);
+    console.warn('orbital_shadow_boulders.json failed to load', err);
+  }
+
+  // (A2) DTM RELIEF, UNVERIFIED: 3 m DTM local bumps strictly OUTSIDE illuminated shadow coverage
+  try {
+    const dtmData: DtmUnverifiedFile = await (await fetch(import.meta.env.BASE_URL + 'dtm_relief_unverified.json')).json();
+    const dtmMesh = new THREE.InstancedMesh(rockGeoSet[1], dtmUnverMat, dtmData.boulders.length);
+    dtmMesh.frustumCulled = false;
+    let nDtm = 0;
+    for (let i = 0; i < dtmData.boulders.length; i++) {
+      const [bx, bz, dia, prom] = dtmData.boulders[i];
+      if (Math.hypot(bx, bz) < 12) continue;
+      const sx = dia * 0.50;
+      const sy = Math.max(0.40, prom * 0.90);
+      p.set(bx, heightAt(bx, bz) + sy * 0.20, bz);
+      e.set(0.06 * Math.cos(i), (i * 1.618) % (Math.PI * 2), 0.06 * Math.sin(i));
+      q.setFromEuler(e);
+      sc.set(sx, sy, sx * 0.92);
+      m.compose(p, q, sc);
+      dtmMesh.setMatrixAt(nDtm++, m);
+      rockList.push(bx, bz, dia, sy);
+      rockTags.push('dtm-unverified');
+    }
+    dtmMesh.count = nDtm;
+    dtmUnverifiedCount = nDtm;
+    scene.add(dtmMesh);
+    rockMeshes.push(dtmMesh);
+  } catch (err) {
+    console.warn('dtm_relief_unverified.json failed to load', err);
   }
 
   // (B) SUB-RESOLUTION STATISTICAL ROCKS (0.15-2.0 m lunar highland power-law SFD around Moon Base patch)
@@ -468,12 +498,12 @@ rover.add(cameraRig);
 const headYaw = new THREE.Group(); // desktop look / right-stick look offset
 cameraRig.add(headYaw);
 headYaw.add(camera);
-let viewIdx = 2; // v8: start in Chase Cam so articulated rocker-bogie & Perseverance wheels are immediately visible
-let lookYaw = 0, lookPitch = -0.16;
+let viewIdx = 2; // v10: start in Hero Showcase Chase Cam (3/4 framing of rover, solar array, Moon Base & lunar boulders)
+let lookYaw = 0.22, lookPitch = -0.13;
 function applyView() {
   if (viewIdx === 0) { cameraRig.position.set(0, 1.32, 0.62); lookYaw = 0; lookPitch = -0.12; }
   else if (viewIdx === 1) { cameraRig.position.set(0, 2.35, -0.62); lookYaw = 0; lookPitch = -0.12; }
-  else if (viewIdx === 2) { cameraRig.position.set(0, 2.4, 5.4); lookYaw = 0; lookPitch = -0.16; }
+  else if (viewIdx === 2) { cameraRig.position.set(1.25, 2.15, 5.25); lookYaw = 0.22; lookPitch = -0.13; }
   else if (viewIdx === 3) { cameraRig.position.set(-2.35, 0.72, -0.25); lookYaw = -Math.PI / 2; lookPitch = -0.14; } // wheel close-up
   else { cameraRig.position.set(0, 3800, 6200); lookYaw = 0; lookPitch = -0.52; } // Mesa Overview (full 60 km Mons Mouton)
   document.getElementById('bView')!.textContent = 'View: ' + VIEWS[viewIdx] + ' [C]';
@@ -1347,11 +1377,11 @@ function updateLabels() {
     const i = cand[j], x = rockList[i * 4], z = rockList[i * 4 + 1], size = rockList[i * 4 + 2];
     const tag = rockTags[i] ?? 'statistical';
     const d = Math.hypot(x - rx, z - rz);
-    if (d > (tag === 'orbital-mapped' ? 120 : 60) || size < 0.35) continue;
+    if (d > (tag === 'orbital-shadow' || tag === 'dtm-unverified' ? 140 : 60) || size < 0.35) continue;
     const y = heightAt(x, z) + size * 0.6 + 0.6;
     if (!inView(x, y, z)) continue;
-    const lbl = tag === 'orbital-mapped' ? '[ORB-MAP] ' : tag === 'challenge' ? '[CHAL] ' : '[STAT] ';
-    const col = tag === 'orbital-mapped' ? CYAN : tag === 'challenge' ? '#ff7be5' : GREEN;
+    const lbl = tag === 'orbital-shadow' ? '[ORB-SHADOW] ' : tag === 'dtm-unverified' ? '[DTM-UNVER] ' : tag === 'challenge' ? '[CHAL] ' : '[STAT] ';
+    const col = tag === 'orbital-shadow' ? CYAN : tag === 'dtm-unverified' ? AMBER : tag === 'challenge' ? '#ff7be5' : GREEN;
     setLabel(n++, lbl + size.toFixed(1) + 'm · ' + d.toFixed(0) + 'm', x, y, z, d, col, 1);
   }
   void fx; void fz;
@@ -1417,17 +1447,19 @@ function drawRadar(ctx: CanvasRenderingContext2D, cx: number, cy: number, rad: n
   for (let i = 0; i < rockList.length; i += 4) {
     if (rockList[i + 2] < 0.25) continue;
     const tag = rockTags[i / 4] ?? 'statistical';
-    if (tag === 'orbital-mapped') plot(rockList[i], rockList[i + 1], '#5ceeff', 3.4, 1);
+    if (tag === 'orbital-shadow') plot(rockList[i], rockList[i + 1], '#00f0ff', 3.8, 1);
+    else if (tag === 'dtm-unverified') plot(rockList[i], rockList[i + 1], '#f5c56b', 3.0, 1);
     else if (tag === 'challenge') plot(rockList[i], rockList[i + 1], '#ff66d9', 3.0, 0);
     else plot(rockList[i], rockList[i + 1], 'rgba(142,255,176,0.85)', 2.0, 0);
   }
   for (let i = 0; i < hazX.length; i++) plot(hazX[i], hazZ[i], 'rgba(255,90,90,0.55)', 1.6, 1);
   if (startPinPos) plot(startPinPos.x, startPinPos.z, '#5dff9a', 5.0, 0);
   if (goalPinPos) plot(goalPinPos.x, goalPinPos.z, '#ffe45c', 5.5, 1);
-  ctx.font = 'bold 20px "Courier New", monospace';
-  ctx.fillStyle = '#5ceeff'; ctx.fillText('■ORB', cx - rad + 4, cy + rad + 22);
-  ctx.fillStyle = '#8effb0'; ctx.fillText('●STAT', cx - 32, cy + rad + 22);
-  ctx.fillStyle = '#ff66d9'; ctx.fillText('●CHAL', cx + 52, cy + rad + 22);
+  ctx.font = 'bold 18px "Courier New", monospace';
+  ctx.fillStyle = '#00f0ff'; ctx.fillText('■SHAD', cx - rad - 4, cy + rad + 22);
+  ctx.fillStyle = '#f5c56b'; ctx.fillText('■DTM?', cx - 72, cy + rad + 22);
+  ctx.fillStyle = '#8effb0'; ctx.fillText('●STAT', cx + 12, cy + rad + 22);
+  ctx.fillStyle = '#ff66d9'; ctx.fillText('●CHAL', cx + 90, cy + rad + 22);
   // v7 base structures: blips with short tags (within 100 m ring; farther ones clamped to rim)
   const radarTags: { x0: number; y0: number; x1: number; y1: number }[] = [];
   for (const b of baseItems) {
@@ -1555,7 +1587,7 @@ function drawHUD(fps: number) {
   else banner = (tel ? SWERVE_MODE_LABELS[tel.swerveMode] : 'DRIVE') + ' · ' + spd.toFixed(2) + ' m/s';
   hudText(ctx, banner, cx, 236, 'bold 36px "Courier New", monospace', bcol, 'center');
   hudText(ctx, status + ' ' + s.toFixed(1) + '°', cx - 640, 236, 'bold 36px "Courier New", monospace', col, 'center');
-  hudText(ctx, 'v9 · ENG SIM · ' + HUD_MODES[hudMode], cx + 660, 236, 'bold 36px "Courier New", monospace', '#ffe45c', 'center');
+  hudText(ctx, 'v10 · ENG SIM · ' + HUD_MODES[hudMode], cx + 660, 236, 'bold 36px "Courier New", monospace', '#ffe45c', 'center');
   if (hudMode === 0) {
     const srcInf = qTerrain.sourceAt(rx, rz);
     const srcLbl = srcInf.source.replace('_', ' ').toUpperCase() + ' (LOD ' + srcInf.lod + ', ' + srcInf.resolutionM.toFixed(0) + 'm)';
@@ -1577,10 +1609,11 @@ function drawHUD(fps: number) {
       L.push(['TIP MARGIN · MAX CLIMB', '+' + mc.slopeMarginDeg.toFixed(1) + '° · ' + tel.slopeCap.maxClimbableSlopeDeg.toFixed(1) + '°', mc.tipWarning ? RED : (s > tel.slopeCap.maxClimbableSlopeDeg ? AMBER : '#eafff2')]);
       L.push(['ROCKER L/R · BOGIE L/R', tel.rockerLDeg.toFixed(1) + '/' + tel.rockerRDeg.toFixed(1) + '° · ' + tel.bogieLDeg.toFixed(1) + '/' + tel.bogieRDeg.toFixed(1) + '°', CYAN]);
     }
-    L.push(['ROCKS (ORB/STAT/CHAL)', orbitalCount + ' / ' + statisticalCount + ' / ' + challengeCount, CYAN]);
+    L.push(['SHAD/DTM?/STAT/CHAL', orbitalShadowCount + '/' + dtmUnverifiedCount + '/' + statisticalCount + '/' + challengeCount, CYAN]);
     if (qRock.i >= 0) {
-      const rtag = rockTags[qRock.i] === 'orbital-mapped' ? 'ORB' : rockTags[qRock.i] === 'challenge' ? 'CHAL' : 'STAT';
-      L.push(['ROCK AHEAD [' + rtag + ']', rockList[qRock.i * 4 + 2].toFixed(1) + 'm · ' + qRock.d.toFixed(0) + 'm', rtag === 'ORB' ? CYAN : rtag === 'CHAL' ? '#ff7be5' : '#eafff2']);
+      const rt = rockTags[qRock.i];
+      const rtag = rt === 'orbital-shadow' ? 'ORB-SHAD' : rt === 'dtm-unverified' ? 'DTM-UNV' : rt === 'challenge' ? 'CHAL' : 'STAT';
+      L.push(['ROCK AHEAD [' + rtag + ']', rockList[qRock.i * 4 + 2].toFixed(1) + 'm · ' + qRock.d.toFixed(0) + 'm', rt === 'orbital-shadow' ? CYAN : rt === 'dtm-unverified' ? AMBER : rt === 'challenge' ? '#ff7be5' : '#eafff2']);
     } else L.push(['ROCK AHEAD', 'CLEAR', '#eafff2']);
     if (qHaz.i >= 0) {
       const i = qHaz.i;
@@ -2013,6 +2046,7 @@ function setChallengeMode(on: boolean, seed = challengeSeed) {
   b1.textContent = lbl; b2.textContent = lbl;
   b1.classList.toggle('chalOn', on); b2.classList.toggle('chalOn', on);
   (document.getElementById('inSeed') as HTMLInputElement).value = String(seed);
+  const elC = document.getElementById('lgChal'); if (elC) elC.textContent = String(challengeCount);
 }
 
 function updateNavLogUI(log: AutoNavRunLog | null) {
@@ -2156,7 +2190,26 @@ function startAutonomousRun(sx: number, sz: number, gx: number, gz: number) {
   (document.getElementById('inSeed') as HTMLInputElement).onchange = () => {
     if (challengeOn) setChallengeMode(true, Number((document.getElementById('inSeed') as HTMLInputElement).value) || 42);
   };
-  window.addEventListener('keydown', (e) => { if (e.key.toLowerCase() === 'g') toggleMap(); });
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    if (k === 'g') toggleMap();
+    if (k === 'l') {
+      const lg = document.getElementById('rockLegend')!;
+      const next = lg.style.display === 'none';
+      lg.style.display = next ? 'block' : 'none';
+      document.getElementById('bLegend')!.classList.toggle('on', next);
+    }
+  });
+  document.getElementById('bLegend')!.onclick = () => {
+    const lg = document.getElementById('rockLegend')!;
+    const next = lg.style.display === 'none';
+    lg.style.display = next ? 'block' : 'none';
+    document.getElementById('bLegend')!.classList.toggle('on', next);
+  };
+  const s1 = document.getElementById('lgOrbShad'); if (s1) s1.textContent = String(orbitalShadowCount);
+  const s2 = document.getElementById('lgDtmUnv'); if (s2) s2.textContent = String(dtmUnverifiedCount);
+  const s3 = document.getElementById('lgStat'); if (s3) s3.textContent = String(statisticalCount);
+  const s4 = document.getElementById('lgChal'); if (s4) s4.textContent = String(challengeCount);
 }
 
 // ---------- loop ----------
@@ -2420,7 +2473,7 @@ document.getElementById('loading')!.style.display = 'none';
     tel: latestTel, mitigation: sim.mitigation,
     activeTiles: qTerrain.getActiveTileCount(),
     terrainSource: qTerrain.sourceAt(rx, rz),
-    rockCounts: { orbital: orbitalCount, statistical: statisticalCount, challenge: challengeCount },
+    rockCounts: { orbitalShadow: orbitalShadowCount, dtmUnverified: dtmUnverifiedCount, statistical: statisticalCount, challenge: challengeCount },
     challengeOn, challengeSeed,
     autoNavActive: autoNav.active, lastAutoRes, runLog: autoNav.log,
   }),
