@@ -1,5 +1,5 @@
-// v6 offline cache. Versioned name: bump CACHE when releasing so old caches are dropped.
-const CACHE = 'mons-mouton-vr-v6';
+// v7 offline cache. Versioned name: bump CACHE when releasing so old caches are dropped.
+const CACHE = 'mons-mouton-vr-v7';
 const BASE = '/mons-mouton-vr/';
 const PRECACHE = [
   BASE, BASE + 'index.html', BASE + 'terrain.json', BASE + 'lowarms_rover.glb',
