@@ -1,5 +1,5 @@
-// Offline cache for 4th Rock Mons Mouton Rover Engineering Simulation (v9 — Full Mesa Quadtree)
-const CACHE = 'mmvr-v9';
+// Offline cache for 4th Rock Mons Mouton Rover Engineering Simulation (v10 — Orbital-Shadow Showcase)
+const CACHE = 'mmvr-v10';
 const PRECACHE = [
   './',
   './index.html',
@@ -8,7 +8,8 @@ const PRECACHE = [
   './mesa_quadtree_1.bin',
   './mesa_quadtree_2.bin',
   './mesa_quadtree_3.bin',
-  './orbital_boulders.json',
+  './orbital_shadow_boulders.json',
+  './dtm_relief_unverified.json',
   './mesa_overview.png',
   './lowarms_body_v8.glb',
   './draco/draco_decoder.js',
