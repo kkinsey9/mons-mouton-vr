@@ -113,7 +113,13 @@ export class QuadtreeTerrain {
         if (!r.ok) throw new Error('manifest http ' + r.status);
         return r.json() as Promise<MesaManifest>;
       }),
-      fetchBinaryWithBase64Fallback(baseUrl + 'mesa_quadtree.bin'),
+      Promise.all([0, 1, 2, 3].map((i) => fetchBinaryWithBase64Fallback(baseUrl + 'mesa_quadtree_' + i + '.bin'))).then((parts) => {
+        const total = parts.reduce((acc, b) => acc + b.byteLength, 0);
+        const merged = new Uint8Array(total);
+        let off = 0;
+        for (const b of parts) { merged.set(new Uint8Array(b), off); off += b.byteLength; }
+        return merged.buffer;
+      }),
     ]);
     return new QuadtreeTerrain(manRes, binBuf, regolithTex);
   }
