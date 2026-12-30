@@ -4,58 +4,85 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
     <link rel="icon" href="data:," />
-    <title>4th Rock — Mons Mouton Rover Engineering Simulation (VR) v8</title>
+    <title>4th Rock — Mons Mouton Mesa Engineering Simulation (VR) v9</title>
     <style>
       html, body { margin: 0; padding: 0; overflow: hidden; background: #000; color: #e8eef6; font-family: system-ui, -apple-system, sans-serif; }
       #ui {
-        position: fixed; top: 12px; left: 12px; z-index: 10; display: flex; flex-wrap: wrap; gap: 6px;
-        max-width: min(94vw, 680px); pointer-events: auto;
+        position: fixed; top: 10px; left: 10px; z-index: 10; display: flex; flex-wrap: wrap; gap: 6px;
+        max-width: min(94vw, 820px); pointer-events: auto;
       }
-      #ui button, #engPanel button, #engPanel select {
-        background: rgba(14, 18, 28, 0.84); color: #e8eef6; border: 1px solid rgba(160, 195, 255, 0.35);
+      #ui button, #engPanel button, #engPanel select, #mapModal button, #engPanel input[type="number"] {
+        background: rgba(14, 18, 28, 0.86); color: #e8eef6; border: 1px solid rgba(160, 195, 255, 0.35);
         border-radius: 7px; padding: 6px 10px; font-size: 12px; cursor: pointer; backdrop-filter: blur(6px);
       }
-      #ui button:hover, #engPanel button:hover { background: rgba(34, 46, 70, 0.92); }
-      #ui button.on, #engPanel button.on { border-color: #5dff9a; color: #5dff9a; }
+      #ui button:hover, #engPanel button:hover, #mapModal button:hover { background: rgba(34, 46, 70, 0.92); }
+      #ui button.on, #engPanel button.on, #mapModal button.on { border-color: #5dff9a; color: #5dff9a; }
+      #ui button.chalOn, #engPanel button.chalOn { border-color: #ff66d9; color: #ff8be2; }
       #hint {
         position: fixed; bottom: 10px; left: 12px; z-index: 10; font-size: 11px; color: #b8c6dc;
         background: rgba(10, 14, 22, 0.72); padding: 6px 10px; border-radius: 7px; pointer-events: none;
-        max-width: 58vw;
+        max-width: 56vw;
       }
       #engPanel {
-        position: fixed; right: 12px; bottom: 12px; z-index: 15; width: 318px; max-height: 82vh; overflow-y: auto;
-        background: rgba(10, 14, 22, 0.88); border: 1px solid rgba(110, 215, 255, 0.4); border-radius: 10px;
+        position: fixed; right: 12px; bottom: 12px; z-index: 15; width: 328px; max-height: 86vh; overflow-y: auto;
+        background: rgba(10, 14, 22, 0.90); border: 1px solid rgba(110, 215, 255, 0.4); border-radius: 10px;
         padding: 10px 12px; font-size: 12px; color: #dce8f8; backdrop-filter: blur(8px);
         font-family: "Courier New", monospace;
       }
-      #engPanel h3 { margin: 0 0 6px 0; font-size: 13px; color: #ffe45c; letter-spacing: 0.5px; display: flex; justify-content: space-between; }
+      #engPanel h3 { margin: 0 0 6px 0; font-size: 13px; color: #ffe45c; letter-spacing: 0.4px; display: flex; justify-content: space-between; }
       #engPanel .sec { border-top: 1px solid rgba(130, 170, 220, 0.22); margin-top: 7px; padding-top: 6px; }
       #engPanel .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 4px 0; }
-      #engPanel input[type="range"] { width: 150px; accent-color: #5dff9a; }
+      #engPanel input[type="range"] { width: 145px; accent-color: #5dff9a; }
+      #engPanel input[type="number"] { width: 68px; padding: 3px 6px; text-align: center; }
       #engPanel .btnRow { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
       #engPanel .btnRow button { padding: 4px 7px; font-size: 11px; flex: 1 1 auto; }
       #engPanel .stat { font-size: 11px; line-height: 1.4; color: #bfe8cf; }
       #engPanel .warn { color: #ff6b6b; font-weight: bold; }
+      #mapModal {
+        position: fixed; top: 54px; left: 12px; z-index: 25; width: 390px; display: none;
+        background: rgba(8, 12, 20, 0.94); border: 1px solid rgba(93, 255, 154, 0.55); border-radius: 12px;
+        padding: 10px; font-family: "Courier New", monospace; font-size: 11px; color: #dce8f8;
+      }
+      #mapCanvas { width: 368px; height: 368px; border-radius: 8px; cursor: crosshair; display: block; border: 1px solid rgba(255,255,255,0.2); }
       #loading {
-        position: fixed; inset: 0; display: grid; place-items: center; background: #04060a; z-index: 20;
+        position: fixed; inset: 0; display: grid; place-items: center; background: #04060a; z-index: 30;
         font-size: 16px; letter-spacing: 0.4px;
       }
       .vrbtn { z-index: 15 !important; }
     </style>
-    <script type="module" crossorigin src="/mons-mouton-vr/assets/index-Dr1woRXN.js"></script>
+    <script type="module" crossorigin src="/mons-mouton-vr/assets/index-BJv6xoJ8.js"></script>
   </head>
   <body>
-    <div id="loading">Loading NASA LROC NAC Mons Mouton terrain &amp; v8 Engineering Simulation…</div>
+    <div id="loading">Streaming NASA Mons Mouton Full Mesa (1,857 km²) Quadtree &amp; v9 Engineering Sim…</div>
     <div id="ui">
       <button id="bOverlay" class="on">Slope GO/NO-GO [O]</button>
       <button id="bSpeed">Speed: 1.5 m/s [V]</button>
       <button id="bView">View: Chase [C]</button>
       <button id="bSwerve" class="on">Swerve: FREE [M]</button>
+      <button id="bMap">Mesa Start/Goal [G]</button>
+      <button id="bChallenge">Challenge: OFF</button>
       <button id="bPanel" class="on">Eng Panel [P]</button>
       <button id="bReset">Reset [R]</button>
     </div>
+
+    <div id="mapModal">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <b style="color:#ffe45c">MONS MOUTON MESA (1,857 km² · 64×64 km)</b>
+        <button id="bCloseMap" style="padding:2px 8px">✕</button>
+      </div>
+      <canvas id="mapCanvas" width="512" height="512"></canvas>
+      <div style="margin-top:6px;color:#a8c2dc">Click map: 1st = <span style="color:#5dff9a">START pin</span> · 2nd = <span style="color:#ffe45c">GOAL pin</span> (pure terrain: no pre-planned route)</div>
+      <div class="btnRow" style="margin-top:6px;display:flex;gap:5px">
+        <button id="bPickNear">Local 60m Test</button>
+        <button id="bStartAuto" class="on">Run AutoNav</button>
+        <button id="bStopAuto">Stop</button>
+        <button id="bClearPins">Clear Pins</button>
+      </div>
+      <div id="mapInfo" style="margin-top:5px;color:#bfe8cf">No pins placed.</div>
+    </div>
+
     <div id="engPanel">
-      <h3><span>v8 ENG SIM · v31 PROVISIONAL</span><span style="color:#5dff9a">1/6 g</span></h3>
+      <h3><span>v9 ENG SIM · v31 PROVISIONAL</span><span style="color:#5dff9a">1/6 g</span></h3>
       <div class="row"><span>Payload: <b id="valMass">0 kg</b></span><input id="slMass" type="range" min="0" max="500" step="1" value="0" /></div>
       <div class="btnRow" style="margin-bottom:4px">
         <button id="bPay0">0 kg</button>
@@ -71,6 +98,19 @@
           <button data-swerve="SPIN">SPIN</button>
           <button data-swerve="ACKERMANN">ACKER</button>
         </div>
+      </div>
+      <div class="sec">
+        <div>OBSTACLE CHALLENGE &amp; AUTONAV (LL4 STEREO):</div>
+        <div class="row">
+          <button id="bChalToggle">Challenge: OFF</button>
+          <span>Seed <input id="inSeed" type="number" value="42" min="1" max="99999" /></span>
+        </div>
+        <div class="btnRow">
+          <button id="bOpenMap2">Start/Goal Map [G]</button>
+          <button id="bQuickAuto">AutoNav 60m</button>
+          <button id="bStopAuto2">Stop Nav</button>
+        </div>
+        <div class="stat" id="navLogBox" style="margin-top:4px;color:#9ee8ff">AutoNav: IDLE (manual drive)</div>
       </div>
       <div class="sec">
         <div>TERRAMECHANICS MITIGATIONS:</div>
@@ -103,8 +143,8 @@
       <div class="sec stat" id="engStats">Initializing physics…</div>
     </div>
     <div id="hint">
-      Desktop: W/S fwd/back · A/D strafe/steer · Q/E yaw · Drag look · M swerve · F avoid · H HUD · C view · P panel<br />
-      Quest 2 VR: Left stick translate · Right stick X rotate · R-B swerve · L-X avoid · R-A overlay · Squeeze view
+      Desktop: W/S fwd · A/D strafe · Q/E yaw · G Mesa Start/Goal map · M swerve · F avoid · H HUD · C view · P panel<br />
+      Quest 2 VR: L-stick translate · R-stick rotate · R-B swerve · L-X avoid · R-A overlay · Squeeze view
     </div>
   </body>
 </html>
